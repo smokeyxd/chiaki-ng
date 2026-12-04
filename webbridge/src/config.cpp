@@ -15,9 +15,16 @@ namespace fs = std::filesystem;
 
 static std::string default_config_path()
 {
+#ifdef _WIN32
+	const char *appdata = std::getenv("APPDATA");
+	if(appdata && *appdata)
+		return std::string(appdata) + "\\chiaki-web\\config.json";
+	return "chiaki-web-config.json";
+#else
 	const char *xdg = std::getenv("XDG_CONFIG_HOME");
 	std::string base = xdg && *xdg ? xdg : std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") + "/.config";
 	return base + "/chiaki-web/config.json";
+#endif
 }
 
 static std::string hex_encode(const uint8_t *buf, size_t size)

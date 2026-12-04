@@ -3,9 +3,13 @@
 find_package(LibDataChannel QUIET)
 if(NOT LibDataChannel_FOUND)
 	find_library(DATACHANNEL_LIB datachannel REQUIRED)
-	add_library(LibDataChannel::LibDataChannel SHARED IMPORTED)
+	add_library(LibDataChannel::LibDataChannel UNKNOWN IMPORTED)
 	set_target_properties(LibDataChannel::LibDataChannel PROPERTIES IMPORTED_LOCATION "${DATACHANNEL_LIB}")
 endif()
+
+find_package(Threads REQUIRED)
+
+find_package(OpenSSL 1.1.1 REQUIRED)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(OPUS_PC REQUIRED IMPORTED_TARGET opus)
@@ -34,16 +38,35 @@ FetchContent_Declare(cpp-httplib
 
 FetchContent_MakeAvailable(nlohmann_json cpp-httplib)
 
-add_executable(chiaki-webbridge
+option(CHIAKI_WEBBRIDGE_DEMO "Build the webbridge demo source (dev only, POSIX only)" OFF)
+if(CHIAKI_WEBBRIDGE_DEMO AND WIN32)
+	message(FATAL_ERROR "CHIAKI_WEBBRIDGE_DEMO is POSIX-only (popen/poll on a /bin/sh pipeline)")
+endif()
+
+set(WEBBRIDGE_SOURCES
 	src/main.cpp
 	src/config.cpp
 	src/chiakisource.cpp
-	src/demosource.cpp
 	src/relay.cpp
 	src/wstransport.cpp
 	src/discoverymgr.cpp
 	src/registration.cpp
-	src/server.cpp)
+	src/server.cpp
+	src/ticket.cpp)
+if(CHIAKI_WEBBRIDGE_DEMO)
+	list(APPEND WEBBRIDGE_SOURCES src/demosource.cpp)
+endif()
+
+add_executable(chiaki-webbridge ${WEBBRIDGE_SOURCES})
+
+if(CHIAKI_WEBBRIDGE_DEMO)
+	target_compile_definitions(chiaki-webbridge PRIVATE CHIAKI_WEBBRIDGE_DEMO)
+endif()
+
+if(WIN32)
+	target_compile_definitions(chiaki-webbridge PRIVATE _WIN32_WINNT=0x0A00)
+	target_link_libraries(chiaki-webbridge iphlpapi ws2_32)
+endif()
 
 set_target_properties(chiaki-webbridge PROPERTIES
 	CXX_STANDARD 17
@@ -57,11 +80,19 @@ target_link_libraries(chiaki-webbridge
 	PkgConfig::OPUS_PC
 	nlohmann_json::nlohmann_json
 	httplib::httplib
+	OpenSSL::Crypto
 	Threads::Threads)
 
 # Default frontend location next to the binary for `ninja && run` workflows.
-# Symlink (not copy) so edits to the frontend sources are always live.
-add_custom_command(TARGET chiaki-webbridge POST_BUILD
-	COMMAND ${CMAKE_COMMAND} -E rm -rf "$<TARGET_FILE_DIR:chiaki-webbridge>/frontend"
-	COMMAND ${CMAKE_COMMAND} -E create_symlink
-	"${CMAKE_CURRENT_SOURCE_DIR}/frontend" "$<TARGET_FILE_DIR:chiaki-webbridge>/frontend")
+if(WIN32)
+	add_custom_command(TARGET chiaki-webbridge POST_BUILD
+		COMMAND ${CMAKE_COMMAND} -E rm -rf "$<TARGET_FILE_DIR:chiaki-webbridge>/frontend"
+		COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_CURRENT_SOURCE_DIR}/frontend" "$<TARGET_FILE_DIR:chiaki-webbridge>/frontend")
+else()
+	# Symlink (not copy) so edits to the frontend sources are always live.
+	add_custom_command(TARGET chiaki-webbridge POST_BUILD
+		COMMAND ${CMAKE_COMMAND} -E rm -rf "$<TARGET_FILE_DIR:chiaki-webbridge>/frontend"
+		COMMAND ${CMAKE_COMMAND} -E create_symlink
+		"${CMAKE_CURRENT_SOURCE_DIR}/frontend" "$<TARGET_FILE_DIR:chiaki-webbridge>/frontend")
+endif()

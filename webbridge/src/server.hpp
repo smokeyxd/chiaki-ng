@@ -5,6 +5,7 @@
 #include "config.hpp"
 #include "discoverymgr.hpp"
 #include "source.hpp"
+#include "ticket.hpp"
 #include "transport.hpp"
 
 #include <rtc/rtc.hpp>
@@ -13,17 +14,20 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace httplib
 {
 class Server;
+struct Request;
+struct Response;
 }
 
 struct ServerOptions
 {
 	uint16_t http_port = 9080;
 	uint16_t ws_port = 9081;
-	std::string bind_address = "0.0.0.0";
+	std::string bind_address = "127.0.0.1";
 	std::string frontend_dir = "frontend";
 };
 
@@ -60,6 +64,7 @@ private:
 	};
 
 	void setup_rest();
+	bool reject_by_gate(const httplib::Request &req, httplib::Response &res) const;
 	void on_ws_client(std::shared_ptr<rtc::WebSocket> ws);
 	void handle_ws_message(std::shared_ptr<rtc::WebSocket> ws, const std::string &msg);
 	void handle_ws_binary(std::shared_ptr<rtc::WebSocket> ws, const uint8_t *data, size_t size);
@@ -76,6 +81,11 @@ private:
 	Config &config;
 	DiscoveryManager discovery;
 
+	std::vector<std::string> allowed_http_hosts;
+	std::vector<std::string> allowed_origins;
+
+	std::unique_ptr<TicketVerifier> tickets;
+
 	std::unique_ptr<httplib::Server> http;
 	std::thread http_thread;
 	std::unique_ptr<rtc::WebSocketServer> ws_server;
@@ -87,4 +97,5 @@ private:
 	// shared_ptrs but does not retain them)
 	std::mutex clients_mutex;
 	std::vector<std::shared_ptr<rtc::WebSocket>> clients;
+	size_t allowed_clients = 0;
 };

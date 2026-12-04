@@ -2,6 +2,13 @@
 
 Play PlayStation Remote Play in any modern browser (desktop or mobile).
 
+> **Hardened fork (gta6):** this branch binds HTTP and signaling to loopback
+> only, checks Host and Origin, and requires `CHIAKI_WEB_TOKEN` plus a one-time
+> gateway ticket. It is meant to sit behind a local agent, not to be exposed
+> directly. The "Exposing publicly (Cloudflare Tunnel)" setup below no longer
+> works by design. See the "Hardened fork" section at the end of `PROTOCOL.md`
+> and `.env.example`.
+
 A small headless bridge embeds libchiaki and runs the actual Remote Play
 session; the browser is a thin client. Architecture modeled on
 [moonlight-web](https://github.com/linckosz/moonlight-web):
@@ -111,7 +118,23 @@ LD_LIBRARY_PATH=/path/to/libnice-datachannel/lib ./chiaki-webbridge
   signaling and media are standard WebRTC, so a TURN server drops in).
 - PSN remote connection (holepunch) path not wired up yet.
 - One streaming client at a time.
-- Motion, adaptive triggers, and PS5 haptics are not available in browsers;
-  rumble maps to Gamepad `dual-rumble` where supported.
+- Motion is not passed to the browser. Adaptive trigger effects reach a
+  DualSense connected over WebHID (see below), as the console sends them.
+  PS5 haptics are turned into plain rumble, as the desktop app does for
+  controllers without haptics. That rumble moves the motors on almost every
+  frame, so the page cuts its quiet levels (stream menu, Vibration filter:
+  off, light, medium or strong; medium by default).
+  Rumble maps to Gamepad `dual-rumble` where supported; Chrome offers none
+  for a DualSense, so in Chrome and Edge the stream menu's Vibration entry
+  connects it over WebHID instead. With the DualSense on USB, that entry then
+  switches to full haptics: the page plays the console's haptics audio on
+  the controller's own haptics channels (3 and 4 of its sound output), as
+  the desktop app does, and cuts the rumble made from it. Chrome may ask for
+  the microphone first, since it names sound outputs and lets a page choose
+  one only with that permission; the page closes the microphone at once and
+  records nothing. If Windows opens the controller with fewer than 4
+  channels, set it to Quadraphonic in the sound settings. The page reports
+  its vibration state and rumble totals in the bridge log
+  (`webbridge[client]: [vibration]`, `[rumble]` and `[haptics]` lines).
 - HTTPS/WSS not terminated by the bridge; use a reverse proxy if you need
   secure origins (required for gamepad on some browsers when not localhost).

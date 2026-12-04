@@ -2,7 +2,10 @@
 
 #include "server.hpp"
 #include "chiakisource.hpp"
+#include "envflag.hpp"
+#ifdef CHIAKI_WEBBRIDGE_DEMO
 #include "demosource.hpp"
+#endif
 #include "log.hpp"
 #include "registration.hpp"
 #include "relay.hpp"
@@ -12,7 +15,17 @@
 
 #include <httplib.h>
 
+#include <openssl/crypto.h>
+
+#if __has_include(<rtc/version.h>)
+#include <rtc/version.h>
+#endif
+#if !defined(RTC_VERSION_MAJOR) || (RTC_VERSION_MAJOR == 0 && RTC_VERSION_MINOR < 25)
+#error "chiaki-webbridge needs libdatachannel >= 0.25.0 (rtc::WebSocket::requestHeaders, used for the signaling Origin/Host check)"
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -21,21 +34,83 @@ using nlohmann::json;
 
 static const char *BRIDGE_VERSION = "0.1.0";
 
-// Optional shared-secret gate (CHIAKI_WEB_TOKEN in the environment / .env):
-// defense in depth while the bridge is exposed publicly. Static assets and
-// /api/info stay open; anything that touches the console requires the token.
+static constexpr size_t kMaxSignalingClients = 4;
+static constexpr size_t kMaxSignalingSockets = 64;
+static constexpr size_t kMaxSignalingMessageBytes = 64 * 1024;
+
+static constexpr size_t kMinWebTokenLength = 32;
+
 static std::string web_token()
 {
 	const char *t = std::getenv("CHIAKI_WEB_TOKEN");
 	return t ? t : "";
 }
 
+static bool token_equals(const std::string &given, const std::string &expected)
+{
+	return !expected.empty() && given.size() == expected.size()
+		&& CRYPTO_memcmp(given.data(), expected.data(), expected.size()) == 0;
+}
+
 static bool request_authorized(const httplib::Request &req)
 {
-	std::string token = web_token();
-	if(token.empty())
-		return true;
-	return req.get_header_value("X-Auth-Token") == token;
+	return token_equals(req.get_header_value("X-Auth-Token"), web_token());
+}
+
+static std::string to_lower_ascii(std::string s)
+{
+	for(auto &c : s)
+		if(c >= 'A' && c <= 'Z')
+			c = (char)(c - 'A' + 'a');
+	return s;
+}
+
+static std::string trim_ascii(const std::string &s)
+{
+	const size_t b = s.find_first_not_of(" \t");
+	if(b == std::string::npos)
+		return "";
+	return s.substr(b, s.find_last_not_of(" \t") - b + 1);
+}
+
+static std::string log_safe(const std::string &s, size_t max_len)
+{
+	std::string out;
+	for(char c : s)
+	{
+		if(out.size() >= max_len)
+		{
+			out += "...";
+			break;
+		}
+		out += (c >= 0x20 && c < 0x7f) ? c : '?';
+	}
+	return out;
+}
+
+static std::vector<std::string> loopback_authorities(const std::string &bind_address, uint16_t port)
+{
+	const std::string p = std::to_string(port);
+	std::vector<std::string> out = {"127.0.0.1:" + p, "localhost:" + p, "[::1]:" + p};
+	const std::string own = (bind_address.find(':') != std::string::npos ? "[" + bind_address + "]" : bind_address) + ":" + p;
+	if(std::find(out.begin(), out.end(), own) == out.end())
+		out.push_back(own);
+	return out;
+}
+
+static bool in_list(const std::vector<std::string> &list, const std::string &value)
+{
+	return std::find(list.begin(), list.end(), value) != list.end();
+}
+
+static bool is_json_content_type(const std::string &content_type)
+{
+	return to_lower_ascii(trim_ascii(content_type.substr(0, content_type.find(';')))) == "application/json";
+}
+
+static bool ws_transport_allowed()
+{
+	return env_flag_on("CHIAKI_ALLOW_WS_TRANSPORT");
 }
 
 static bool reject_unauthorized(const httplib::Request &req, httplib::Response &res)
@@ -145,8 +220,113 @@ void BridgeServer::ws_send_json(const std::shared_ptr<rtc::WebSocket> &ws, const
 	}
 }
 
+bool BridgeServer::reject_by_gate(const httplib::Request &req, httplib::Response &res) const
+{
+	const char *why = nullptr;
+	int status = 403;
+	if(req.get_header_value_count("Host") != 1
+			|| !in_list(allowed_http_hosts, to_lower_ascii(req.get_header_value("Host"))))
+		why = "Host";
+	else if(req.get_header_value_count("Origin") > 1
+			|| (req.has_header("Origin") && !in_list(allowed_origins, to_lower_ascii(req.get_header_value("Origin")))))
+		why = "Origin";
+	else if((req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE")
+			&& !is_json_content_type(req.get_header_value("Content-Type")))
+	{
+		why = "Content-Type";
+		status = 415;
+	}
+	if(!why)
+		return false;
+	CHIAKI_LOGW(bridge_log(), "webbridge: rejected HTTP %s %s (%s check)",
+			log_safe(req.method, 10).c_str(), log_safe(req.path, 60).c_str(), why);
+	res.status = status;
+	res.set_content(json{{"error", std::string(why) + " not allowed"}}.dump(), "application/json");
+	return true;
+}
+
 bool BridgeServer::start()
 {
+	{
+		const std::string token = web_token();
+		if(token.size() < kMinWebTokenLength)
+		{
+			CHIAKI_LOGE(bridge_log(), "webbridge: CHIAKI_WEB_TOKEN is %s; set a random secret of at least %zu characters "
+					"(environment or .env) before starting", token.empty() ? "not set" : "too short", kMinWebTokenLength);
+			return false;
+		}
+		if(token.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != std::string::npos)
+		{
+			CHIAKI_LOGE(bridge_log(), "webbridge: CHIAKI_WEB_TOKEN may only contain A-Z a-z 0-9 - _ (use hex or base64url)");
+			return false;
+		}
+	}
+
+	for(const char *name : {"CHIAKI_ALLOW_CREATE", "CHIAKI_ALLOW_OPTIONS", "CHIAKI_ALLOW_TOUCHPAD", "CHIAKI_ALLOW_WS_TRANSPORT",
+			"CHIAKI_DEV_NO_TICKETS", "CHIAKI_FORCE_RELAY", "CHIAKI_REPORT_DS4"})
+	{
+		if(env_flag_value(name) == EnvFlag::Invalid)
+		{
+			CHIAKI_LOGE(bridge_log(), "webbridge: %s must be one of 1/true/yes/on or 0/false/no/off", name);
+			return false;
+		}
+	}
+	{
+		long deadman_ms = 0;
+		if(!env_int_in_range("CHIAKI_DEADMAN_MS", 100, 2000, 300, deadman_ms))
+		{
+			CHIAKI_LOGE(bridge_log(), "webbridge: CHIAKI_DEADMAN_MS must be an integer from 100 to 2000");
+			return false;
+		}
+	}
+
+	{
+		const char *pub = std::getenv("CHIAKI_TICKET_PUBKEY");
+		const char *aud = std::getenv("CHIAKI_TICKET_AUD");
+		const bool dev_no_tickets = env_flag_on("CHIAKI_DEV_NO_TICKETS");
+		if(pub && *pub)
+		{
+			std::string error;
+			tickets = TicketVerifier::create(pub, aud && *aud ? aud : "chiaki-webbridge", error);
+			if(!tickets)
+			{
+				CHIAKI_LOGE(bridge_log(), "webbridge: %s", error.c_str());
+				return false;
+			}
+			CHIAKI_LOGI(bridge_log(), "webbridge: session tickets required (audience \"%s\")",
+					log_safe(tickets->audience(), 64).c_str());
+		}
+		else if(dev_no_tickets)
+			CHIAKI_LOGW(bridge_log(), "webbridge: CHIAKI_DEV_NO_TICKETS is set: sessions start WITHOUT a gateway ticket "
+					"(LAN tests only, never in production)");
+		else
+		{
+			CHIAKI_LOGE(bridge_log(), "webbridge: CHIAKI_TICKET_PUBKEY is not set; refusing to start "
+					"(CHIAKI_DEV_NO_TICKETS=1 disables tickets for LAN tests only)");
+			return false;
+		}
+	}
+
+	allowed_http_hosts = loopback_authorities(options.bind_address, options.http_port);
+	allowed_origins.clear();
+	for(const auto &h : allowed_http_hosts)
+		allowed_origins.push_back("http://" + h);
+	if(const char *extra = std::getenv("CHIAKI_ALLOWED_ORIGINS"); extra && *extra)
+	{
+		const std::string list = extra;
+		size_t pos = 0;
+		while(pos <= list.size())
+		{
+			size_t comma = list.find(',', pos);
+			if(comma == std::string::npos)
+				comma = list.size();
+			const std::string origin = to_lower_ascii(trim_ascii(list.substr(pos, comma - pos)));
+			if(!origin.empty())
+				allowed_origins.push_back(origin);
+			pos = comma + 1;
+		}
+	}
+
 	// best-effort; REST still works without it. Registered consoles get
 	// direct unicast pings in case broadcast doesn't reach them.
 	{
@@ -163,6 +343,7 @@ bool BridgeServer::start()
 		rtc::WebSocketServerConfiguration wscfg;
 		wscfg.port = options.ws_port;
 		wscfg.bindAddress = options.bind_address;
+		wscfg.connectionTimeout = std::chrono::milliseconds(10000);
 		ws_server = std::make_unique<rtc::WebSocketServer>(wscfg);
 		ws_server->onClient([this](std::shared_ptr<rtc::WebSocket> ws) { on_ws_client(ws); });
 	}
@@ -174,10 +355,27 @@ bool BridgeServer::start()
 
 	// --- HTTP: static frontend + REST
 	http = std::make_unique<httplib::Server>();
+	http->set_payload_max_length(16 * 1024);
+	http->set_keep_alive_max_count(1);
+	http->set_exception_handler([](const httplib::Request &, httplib::Response &res, std::exception_ptr) {
+		res.status = 500;
+		res.set_content("{\"error\":\"internal error\"}", "application/json");
+	});
+	http->set_pre_routing_handler([this](const httplib::Request &req, httplib::Response &res) {
+		if(req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE"
+				|| req.method == "PRI")
+			return httplib::Server::HandlerResponse::Unhandled;
+		return reject_by_gate(req, res) ? httplib::Server::HandlerResponse::Handled
+				: httplib::Server::HandlerResponse::Unhandled;
+	});
 	// The app is tiny and iterated on constantly; stale JS on phones (Safari
 	// caches hard) is far more expensive than re-fetching ~100 KB.
 	http->set_post_routing_handler([](const httplib::Request &, httplib::Response &res) {
 		res.set_header("Cache-Control", "no-store");
+		res.set_header("X-Frame-Options", "DENY");
+		res.set_header("Content-Security-Policy", "frame-ancestors 'none'");
+		res.set_header("X-Content-Type-Options", "nosniff");
+		res.set_header("Referrer-Policy", "no-referrer");
 	});
 	setup_rest();
 	if(!http->set_mount_point("/", options.frontend_dir))
@@ -262,7 +460,7 @@ void BridgeServer::setup_rest()
 	});
 
 	http->Post("/api/wakeup", [this](const httplib::Request &req, httplib::Response &res) {
-		if(reject_unauthorized(req, res))
+		if(reject_by_gate(req, res) || reject_unauthorized(req, res))
 			return;
 		json j = json::parse(req.body, nullptr, false);
 		std::string host = j.is_object() ? j.value("host", "") : "";
@@ -291,7 +489,7 @@ void BridgeServer::setup_rest()
 	});
 
 	http->Post("/api/register", [this](const httplib::Request &req, httplib::Response &res) {
-		if(reject_unauthorized(req, res))
+		if(reject_by_gate(req, res) || reject_unauthorized(req, res))
 			return;
 		json j = json::parse(req.body, nullptr, false);
 		if(!j.is_object() || !j.contains("host") || !j.contains("pin"))
@@ -345,37 +543,89 @@ void BridgeServer::setup_rest()
 
 void BridgeServer::on_ws_client(std::shared_ptr<rtc::WebSocket> ws)
 {
-	CHIAKI_LOGI(bridge_log(), "webbridge: signaling client connected");
 	{
 		std::lock_guard<std::mutex> lock(clients_mutex);
+		if(clients.size() >= kMaxSignalingSockets)
+		{
+			CHIAKI_LOGW(bridge_log(), "webbridge: refusing signaling socket: %zu open", clients.size());
+			ws->close();
+			return;
+		}
 		clients.push_back(ws);
 	}
+	CHIAKI_LOGI(bridge_log(), "webbridge: signaling client connected");
+
+	enum : int { kUndecided = 0, kAllowed = 1, kRejected = 2 };
+	auto verdict = std::make_shared<std::atomic<int>>(kUndecided);
+	auto decide = [this, verdict](const std::shared_ptr<rtc::WebSocket> &ws) {
+		int expected = kUndecided;
+		const auto headers = ws->requestHeaders();
+		const auto origin = headers.find("Origin");
+		const char *why = nullptr;
+		if(headers.count("Host") != 1)
+			why = "Host";
+		else if(headers.count("Origin") > 1
+				|| (origin != headers.end() && !in_list(allowed_origins, to_lower_ascii(trim_ascii(origin->second)))))
+			why = "Origin";
+		{
+			std::lock_guard<std::mutex> lock(clients_mutex);
+			if(!why && allowed_clients >= kMaxSignalingClients)
+				why = "client limit";
+			if(!verdict->compare_exchange_strong(expected, why ? kRejected : kAllowed))
+				return;
+			if(!why)
+				allowed_clients++;
+		}
+		if(why)
+		{
+			CHIAKI_LOGW(bridge_log(), "webbridge: rejected signaling connection (%s check)", why);
+			ws->close();
+		}
+	};
 	auto weak = std::weak_ptr<rtc::WebSocket>(ws);
-	ws->onMessage([this, weak](rtc::message_variant msg) {
+	ws->onOpen([weak, decide]() {
+		if(auto ws = weak.lock())
+			decide(ws);
+	});
+	ws->onMessage([this, weak, verdict, decide](rtc::message_variant msg) {
 		auto ws = weak.lock();
 		if(!ws)
+			return;
+		if(verdict->load() == kUndecided)
+			decide(ws);
+		if(verdict->load() != kAllowed)
 			return;
 		if(std::holds_alternative<rtc::binary>(msg))
 		{
 			// ws transport upstream data (mic PCM)
 			const auto &b = std::get<rtc::binary>(msg);
+			if(b.size() > kMaxSignalingMessageBytes)
+				return;
 			handle_ws_binary(ws, reinterpret_cast<const uint8_t *>(b.data()), b.size());
+			return;
+		}
+		const auto &text = std::get<std::string>(msg);
+		if(text.size() > kMaxSignalingMessageBytes)
+		{
+			CHIAKI_LOGW(bridge_log(), "webbridge: dropped oversized signaling message (%zu bytes)", text.size());
 			return;
 		}
 		try
 		{
-			handle_ws_message(ws, std::get<std::string>(msg));
+			handle_ws_message(ws, text);
 		}
 		catch(const std::exception &e)
 		{
 			CHIAKI_LOGE(bridge_log(), "webbridge: signaling handler error: %s", e.what());
 		}
 	});
-	ws->onClosed([this, weak]() {
+	ws->onClosed([this, weak, verdict]() {
 		auto ws = weak.lock();
 		{
 			std::lock_guard<std::mutex> lock(clients_mutex);
 			clients.erase(std::remove(clients.begin(), clients.end(), ws), clients.end());
+			if(verdict->exchange(kRejected) == kAllowed && allowed_clients > 0)
+				allowed_clients--;
 		}
 		std::shared_ptr<Stream> s;
 		{
@@ -423,12 +673,27 @@ void BridgeServer::handle_ws_message(std::shared_ptr<rtc::WebSocket> ws, const s
 
 	if(type == "start")
 	{
-		std::string token = web_token();
-		if(!token.empty() && j.value("token", "") != token)
+		auto tok = j.find("token");
+		const std::string given = tok != j.end() && tok->is_string() ? tok->get<std::string>() : std::string();
+		if(!token_equals(given, web_token()))
 		{
 			CHIAKI_LOGW(bridge_log(), "webbridge: rejected unauthorized start");
 			ws_send_json(ws, {{"type", "quit"}, {"reason", "unauthorized"}, {"error", true}});
 			return;
+		}
+		if(tickets)
+		{
+			auto tk = j.find("ticket");
+			const std::string ticket = tk != j.end() && tk->is_string() ? tk->get<std::string>() : std::string();
+			std::string reason;
+			const auto claims = tickets->verify_and_consume(ticket, reason);
+			if(!claims)
+			{
+				CHIAKI_LOGW(bridge_log(), "webbridge: rejected start: ticket %s", reason.c_str());
+				ws_send_json(ws, {{"type", "quit"}, {"reason", "unauthorized"}, {"error", true}});
+				return;
+			}
+			CHIAKI_LOGI(bridge_log(), "webbridge: start authorized by ticket for Discord user %s", claims->sub.c_str());
 		}
 		start_stream(ws, j);
 	}
@@ -453,7 +718,9 @@ void BridgeServer::handle_ws_message(std::shared_ptr<rtc::WebSocket> ws, const s
 	}
 	else if(type == "clientlog")
 	{
-		CHIAKI_LOGI(bridge_log(), "webbridge[client]: %s", j.value("msg", "").c_str());
+		auto m = j.find("msg");
+		if(m != j.end() && m->is_string())
+			CHIAKI_LOGI(bridge_log(), "webbridge[client]: %s", log_safe(m->get<std::string>(), 300).c_str());
 	}
 }
 
@@ -482,8 +749,13 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 	bool demo = msg.value("demo", false);
 	if(demo)
 	{
+#ifdef CHIAKI_WEBBRIDGE_DEMO
 		profile.hevc = false; // demo encodes H.264
 		s->source = std::make_shared<DemoSource>(profile);
+#else
+		ws_send_json(ws, {{"type", "quit"}, {"reason", "demo mode is not built in"}, {"error", true}});
+		return;
+#endif
 	}
 	else
 	{
@@ -506,6 +778,11 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 	std::weak_ptr<Stream> weak_stream = s;
 
 	const bool use_webrtc = msg.value("transport", "webrtc") != "ws";
+	if(!use_webrtc && !ws_transport_allowed())
+	{
+		ws_send_json(ws, {{"type", "quit"}, {"reason", "ws transport disabled"}, {"error", true}});
+		return;
+	}
 	if(use_webrtc)
 	{
 		// TURN relay (if configured) as the middle fallback tier: browsers
@@ -662,6 +939,12 @@ void BridgeServer::switch_transport(std::shared_ptr<rtc::WebSocket> ws, const js
 {
 	if(msg.value("transport", "") != "ws")
 		return;
+	if(!ws_transport_allowed())
+	{
+		CHIAKI_LOGW(bridge_log(), "webbridge: switchTransport refused: ws transport disabled (CHIAKI_ALLOW_WS_TRANSPORT)");
+		stop_stream(ws, "ws transport disabled", true, true);
+		return;
+	}
 	std::shared_ptr<Stream> s;
 	{
 		std::lock_guard<std::mutex> lock(stream_mutex);
@@ -691,7 +974,7 @@ void BridgeServer::switch_transport(std::shared_ptr<rtc::WebSocket> ws, const js
 		std::thread([old]() { old->close(); }).detach();
 	}
 	if(s->source)
-		s->source->request_idr();
+		s->source->request_idr_locked();
 }
 
 void BridgeServer::handle_ws_binary(std::shared_ptr<rtc::WebSocket> ws, const uint8_t *data, size_t size)

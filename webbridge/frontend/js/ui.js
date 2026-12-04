@@ -52,6 +52,7 @@ export class Hud {
     this._bitrateBytes = 0;
     this._bitrateAt = 0;
     this._bitrateKbps = 0;
+    this.rumble = null;
   }
 
   setNickname(name) {
@@ -91,7 +92,15 @@ export class Hud {
       `holdback ${s.holdbackMs} ms`,
       `frames   ${s.rendered} drawn / ${s.dropped} dropped`,
     ];
+    if (this.rumble) {
+      const r = this.rumble;
+      lines.push(`rumble   ${r.count} msgs, last ${r.l}/${r.r} → ${r.out}`);
+    }
     this.el.textContent = lines.join('\n');
+  }
+
+  setRumble(info) {
+    this.rumble = info;
   }
 
   toggle() {

@@ -1,21 +1,117 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include "chiakisource.hpp"
+#include "envflag.hpp"
 #include "log.hpp"
 #include "nalparse.hpp"
 
+#include <chiaki/base64.h>
 #include <chiaki/videoreceiver.h>
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 using nlohmann::json;
+
+namespace
+{
+
+constexpr uint32_t kButtonsAlwaysAllowed = CHIAKI_CONTROLLER_BUTTON_CROSS | CHIAKI_CONTROLLER_BUTTON_MOON
+	| CHIAKI_CONTROLLER_BUTTON_BOX | CHIAKI_CONTROLLER_BUTTON_PYRAMID
+	| CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT | CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT
+	| CHIAKI_CONTROLLER_BUTTON_DPAD_UP | CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN
+	| CHIAKI_CONTROLLER_BUTTON_L1 | CHIAKI_CONTROLLER_BUTTON_R1
+	| CHIAKI_CONTROLLER_BUTTON_L3 | CHIAKI_CONTROLLER_BUTTON_R3;
+constexpr uint32_t kButtonsNeverAllowed = CHIAKI_CONTROLLER_BUTTON_PS;
+
+constexpr size_t kMaxInputMessageBytes = 1024;
+constexpr double kInputRatePerSec = 300;
+constexpr double kInputBurst = 60;
+constexpr auto kIdrMinInterval = std::chrono::milliseconds(500);
+constexpr auto kLogInterval = std::chrono::seconds(1);
+constexpr auto kDeadmanLogInterval = std::chrono::seconds(10);
+constexpr auto kDeadmanTick = std::chrono::milliseconds(50);
+
+constexpr uint32_t kHapticMinStrength = 100;
+constexpr uint32_t kHapticMinNonZero = 1 << 9;
+constexpr uint32_t kHapticMaxStrength = 0xFFFF;
+constexpr unsigned kHapticFramesPerLevel = 3;
+constexpr auto kHapticRelease = std::chrono::milliseconds(150);
+
+constexpr double kGyroMax = 30.0;
+constexpr double kAccelMax = 5.0;
+
+bool read_number(const json &j, const char *key, double def, double &out)
+{
+	const auto it = j.find(key);
+	if(it == j.end())
+	{
+		out = def;
+		return true;
+	}
+	if(!it->is_number())
+		return false;
+	out = it->get<double>();
+	return std::isfinite(out);
+}
+
+double clampd(double v, double lo, double hi)
+{
+	return std::min(std::max(v, lo), hi);
+}
+
+uint8_t trigger_reduction(ChiakiDualSenseEffectIntensity i)
+{
+	switch(i)
+	{
+		case Off: return 0xF0;
+		case Weak: return 0x90;
+		case Medium: return 0x60;
+		default: return 0x00;
+	}
+}
+
+uint8_t rumble_reduction(ChiakiDualSenseEffectIntensity i)
+{
+	switch(i)
+	{
+		case Off: return 0x0F;
+		case Weak: return 0x03;
+		case Medium: return 0x02;
+		default: return 0x00;
+	}
+}
+
+const char *intensity_name(ChiakiDualSenseEffectIntensity i)
+{
+	switch(i)
+	{
+		case Off: return "off";
+		case Weak: return "weak";
+		case Medium: return "medium";
+		case Strong: return "strong";
+		default: return "unknown";
+	}
+}
+
+}
 
 ChiakiSource::ChiakiSource(ConsoleConfig console_, StreamProfile profile_, const std::array<uint8_t, 8> &psn_account_id_)
 	: console(std::move(console_)), profile(profile_), psn_account_id(psn_account_id_)
 {
 	chiaki_controller_state_set_idle(&controller_state);
+	allow_create = env_flag_on("CHIAKI_ALLOW_CREATE");
+	allow_options = env_flag_on("CHIAKI_ALLOW_OPTIONS");
+	allow_touchpad = env_flag_on("CHIAKI_ALLOW_TOUCHPAD");
+	report_ds4 = env_flag_on("CHIAKI_REPORT_DS4");
+	long deadman_ms = 300;
+	if(!env_int_in_range("CHIAKI_DEADMAN_MS", 100, 2000, 300, deadman_ms))
+		deadman_ms = 300;
+	deadman_timeout = std::chrono::milliseconds(deadman_ms);
 }
 
 ChiakiSource::~ChiakiSource()
@@ -52,7 +148,7 @@ bool ChiakiSource::start(SourceSink sink_, std::string &error)
 	info.video_profile.bitrate = kbps;
 	info.video_profile_auto_downgrade = true;
 	info.enable_keyboard = false;
-	info.enable_dualsense = true;
+	info.enable_dualsense = !report_ds4;
 	info.audio_video_disabled = CHIAKI_NONE_DISABLED;
 	info.packet_loss_max = 0.05;
 	info.enable_idr_on_fec_failure = true;
@@ -70,16 +166,13 @@ bool ChiakiSource::start(SourceSink sink_, std::string &error)
 	audio_sink.header_cb = audio_header_cb;
 	audio_sink.frame_cb = audio_frame_cb;
 	chiaki_session_set_audio_sink(&session, &audio_sink);
+	if(info.enable_dualsense)
+	{
+		haptics_sink.user = this;
+		haptics_sink.frame_cb = haptics_frame_cb;
+		chiaki_session_set_haptics_sink(&session, &haptics_sink);
+	}
 	chiaki_session_set_event_cb(&session, event_cb, this);
-
-	// Microphone: lib-side Opus encoder + audio sender, fed with PCM from the
-	// browser. Same parameters the Qt GUI uses (2ch/16bit/48kHz, 480-sample
-	// frames — the console requires the resulting exact 40-byte Opus frames).
-	chiaki_opus_encoder_init(&opus_encoder, bridge_log());
-	opus_encoder_inited = true;
-	ChiakiAudioHeader mic_header;
-	chiaki_audio_header_set(&mic_header, 2, 16, 48000, 480);
-	chiaki_opus_encoder_header(&mic_header, &opus_encoder, &session);
 
 	err = chiaki_session_start(&session);
 	if(err != CHIAKI_ERR_SUCCESS)
@@ -89,26 +182,46 @@ bool ChiakiSource::start(SourceSink sink_, std::string &error)
 		session_inited = false;
 		return false;
 	}
+	{
+		std::lock_guard<std::mutex> lock(state_mutex);
+		const auto now = Clock::now();
+		last_controller_input = now;
+		neutral = true;
+		bucket_tokens = kInputBurst;
+		bucket_last = now;
+	}
 	started = true;
+	{
+		std::lock_guard<std::mutex> lock(deadman_mutex);
+		deadman_stop = false;
+	}
+	deadman_thread = std::thread([this] { deadman_loop(); });
 	CHIAKI_LOGI(bridge_log(), "webbridge: session started to %s (%s, %ux%u@%u %s)",
 			console.host.c_str(), console.ps5 ? "PS5" : "PS4",
 			profile.width, profile.height, profile.fps, profile.hevc ? "hevc" : "h264");
+	CHIAKI_LOGI(bridge_log(), "webbridge: input policy: PS blocked, Create %s, Options %s, touchpad click %s, "
+			"mic off, login PIN off, dead-man %lld ms",
+			allow_create ? "allowed" : "blocked", allow_options ? "allowed" : "blocked",
+			allow_touchpad ? "allowed" : "blocked",
+			(long long)deadman_timeout.count());
+	if(report_ds4)
+		CHIAKI_LOGI(bridge_log(), "webbridge: controller reported as a DualShock 4 (CHIAKI_REPORT_DS4)");
+	else
+		CHIAKI_LOGI(bridge_log(), "webbridge: controller reported as a DualSense; haptics go to the page raw and as rumble, "
+				"trigger effects as sent");
 	return true;
 }
 
 void ChiakiSource::stop()
 {
-	mic_live = false;
+	stop_deadman();
 	if(started.exchange(false))
 	{
+		{
+			std::lock_guard<std::mutex> barrier(state_mutex);
+		}
 		chiaki_session_stop(&session);
 		chiaki_session_join(&session);
-	}
-	if(opus_encoder_inited)
-	{
-		std::lock_guard<std::mutex> lock(mic_mutex);
-		chiaki_opus_encoder_fini(&opus_encoder);
-		opus_encoder_inited = false;
 	}
 	if(session_inited)
 	{
@@ -136,6 +249,13 @@ void ChiakiSource::request_idr()
 	}
 	else
 		CHIAKI_LOGW(bridge_log(), "webbridge: IDR request failed: %s", chiaki_error_string(err));
+}
+
+void ChiakiSource::request_idr_locked()
+{
+	std::lock_guard<std::mutex> lock(state_mutex);
+	if(started)
+		request_idr();
 }
 
 bool ChiakiSource::video_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
@@ -184,6 +304,72 @@ void ChiakiSource::audio_frame_cb(uint8_t *buf, size_t buf_size, void *user)
 		self->sink.audio_frame(buf, buf_size);
 }
 
+void ChiakiSource::haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user)
+{
+	auto *self = static_cast<ChiakiSource *>(user);
+	const size_t sample_size = 2 * sizeof(int16_t);
+	if(buf_size == 0 || buf_size % sample_size != 0)
+		return;
+	if(self->haptic_frames++ == 0)
+		CHIAKI_LOGI(bridge_log(), "webbridge: haptics audio arriving (%u-byte frames), passed on raw and as rumble", (unsigned)buf_size);
+
+	if(!self->haptics_off && self->sink.event)
+	{
+		std::string b64(4 * ((buf_size + 2) / 3) + 1, '\0');
+		if(chiaki_base64_encode(buf, buf_size, b64.data(), b64.size()) == CHIAKI_ERR_SUCCESS)
+		{
+			b64.pop_back();
+			self->sink.event(json{{"t", "haptics"}, {"d", b64}}.dump());
+		}
+	}
+
+	const size_t samples = buf_size / sample_size;
+	uint64_t sum_l = 0, sum_r = 0;
+	for(size_t i = 0; i < samples; i++)
+	{
+		int16_t l, r;
+		memcpy(&l, buf + i * sample_size, sizeof(l));
+		memcpy(&r, buf + i * sample_size + sizeof(l), sizeof(r));
+		sum_l += static_cast<uint32_t>(std::abs(static_cast<int32_t>(l))) * 2;
+		sum_r += static_cast<uint32_t>(std::abs(static_cast<int32_t>(r))) * 2;
+	}
+	uint32_t left = static_cast<uint32_t>(sum_l / samples);
+	uint32_t right = static_cast<uint32_t>(sum_r / samples);
+	left = left > kHapticMinStrength ? std::max(left, kHapticMinNonZero) : 0;
+	right = right > kHapticMinStrength ? std::max(right, kHapticMinNonZero) : 0;
+	const uint32_t strength = std::min(std::max(left, right), kHapticMaxStrength);
+
+	std::lock_guard<std::mutex> lock(self->haptic_mutex);
+	self->haptic_last_frame = Clock::now();
+	self->haptic_sum += strength;
+	if(++self->haptic_count < kHapticFramesPerLevel)
+		return;
+	const auto level = static_cast<uint8_t>((self->haptic_sum / kHapticFramesPerLevel) >> 8);
+	self->haptic_sum = 0;
+	self->haptic_count = 0;
+	if(level != self->haptic_level)
+		self->send_haptic_rumble(level);
+}
+
+void ChiakiSource::send_haptic_rumble(uint8_t level)
+{
+	haptic_level = level;
+	haptic_levels_sent++;
+	if(sink.event)
+		sink.event(json{{"t", "rumble"}, {"l", level}, {"r", level}, {"h", 1}}.dump());
+}
+
+void ChiakiSource::haptics_release_check()
+{
+	std::lock_guard<std::mutex> lock(haptic_mutex);
+	if(haptic_level && Clock::now() - haptic_last_frame >= kHapticRelease)
+	{
+		haptic_sum = 0;
+		haptic_count = 0;
+		send_haptic_rumble(0);
+	}
+}
+
 void ChiakiSource::event_cb(ChiakiEvent *event, void *user)
 {
 	auto *self = static_cast<ChiakiSource *>(user);
@@ -197,13 +383,40 @@ void ChiakiSource::event_cb(ChiakiEvent *event, void *user)
 			CHIAKI_LOGI(bridge_log(), "webbridge: session connected");
 			break;
 		case CHIAKI_EVENT_RUMBLE:
+			if(self->rumble_events++ == 0)
+				CHIAKI_LOGI(bridge_log(), "webbridge: rumble events arriving from the console");
 			send({{"t", "rumble"}, {"l", event->rumble.left}, {"r", event->rumble.right}});
 			break;
 		case CHIAKI_EVENT_LED_COLOR:
 			send({{"t", "led"}, {"r", event->led_state[0]}, {"g", event->led_state[1]}, {"b", event->led_state[2]}});
 			break;
+		case CHIAKI_EVENT_HAPTIC_INTENSITY:
+			self->rumble_nibble = rumble_reduction(event->intensity);
+			self->haptics_off = event->intensity == Off;
+			CHIAKI_LOGI(bridge_log(), "webbridge: console vibration intensity: %s", intensity_name(event->intensity));
+			break;
+		case CHIAKI_EVENT_TRIGGER_INTENSITY:
+			self->trigger_nibble = trigger_reduction(event->intensity);
+			self->triggers_off = event->intensity == Off;
+			CHIAKI_LOGI(bridge_log(), "webbridge: console trigger effect intensity: %s", intensity_name(event->intensity));
+			break;
+		case CHIAKI_EVENT_TRIGGER_EFFECTS:
+		{
+			if(self->triggers_off)
+				break;
+			if(self->trigger_effects++ == 0)
+				CHIAKI_LOGI(bridge_log(), "webbridge: trigger effects arriving from the console");
+			const ChiakiTriggerEffectsEvent &te = event->trigger_effects;
+			send({{"t", "trigger"},
+				{"lt", te.type_left}, {"l", std::vector<uint8_t>(te.left, te.left + sizeof(te.left))},
+				{"rt", te.type_right}, {"r", std::vector<uint8_t>(te.right, te.right + sizeof(te.right))},
+				{"i", static_cast<uint8_t>(self->trigger_nibble.load() | self->rumble_nibble.load())}});
+			break;
+		}
 		case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
-			send({{"t", "pinRequest"}, {"incorrect", event->login_pin_request.pin_incorrect}});
+			CHIAKI_LOGW(bridge_log(), "webbridge: console asks for a login PIN; client PIN entry is disabled, ending session");
+			if(self->sink.quit)
+				self->sink.quit("console requires a login PIN (not supported by this bridge)", true);
 			break;
 		case CHIAKI_EVENT_NICKNAME_RECEIVED:
 			send({{"t", "nickname"}, {"name", std::string(event->server_nickname, strnlen(event->server_nickname, sizeof(event->server_nickname)))}});
@@ -213,6 +426,10 @@ void ChiakiSource::event_cb(ChiakiEvent *event, void *user)
 			const char *reason = chiaki_quit_reason_string(event->quit.reason);
 			bool error = chiaki_quit_reason_is_error(event->quit.reason);
 			CHIAKI_LOGI(bridge_log(), "webbridge: session quit: %s", reason);
+			CHIAKI_LOGI(bridge_log(), "webbridge: rumble this session: %u rumble events from the console, "
+					"%u haptics frames, %u levels sent from haptics, %u trigger effects",
+					self->rumble_events.load(), self->haptic_frames.load(), self->haptic_levels_sent.load(),
+					self->trigger_effects.load());
 			if(self->sink.quit)
 				self->sink.quit(reason ? reason : "unknown", error);
 			break;
@@ -226,143 +443,243 @@ void ChiakiSource::handle_input(const std::string &msg)
 {
 	if(!started)
 		return;
-	json j;
-	try
+	if(msg.size() > kMaxInputMessageBytes)
 	{
-		j = json::parse(msg);
-	}
-	catch(const std::exception &)
-	{
+		note_dropped("oversized message");
 		return;
 	}
-	const std::string t = j.value("t", "");
+	bool within_rate;
+	{
+		std::lock_guard<std::mutex> lock(state_mutex);
+		const auto now = Clock::now();
+		const double elapsed = std::chrono::duration<double>(now - bucket_last).count();
+		bucket_last = now;
+		bucket_tokens = std::min(kInputBurst, bucket_tokens + elapsed * kInputRatePerSec);
+		within_rate = bucket_tokens >= 1.0;
+		if(within_rate)
+			bucket_tokens -= 1.0;
+	}
+	if(!within_rate)
+	{
+		note_dropped("rate limit");
+		return;
+	}
+
+	const json j = json::parse(msg, nullptr, false);
+	const auto t_it = j.is_object() ? j.find("t") : j.end();
+	if(t_it == j.end() || !t_it->is_string())
+	{
+		note_dropped("malformed message");
+		return;
+	}
+	const std::string t = t_it->get<std::string>();
 	if(t == "cs")
-	{
-		std::lock_guard<std::mutex> lock(state_mutex);
-		ChiakiControllerState &s = controller_state;
-		uint32_t new_buttons = j.value("b", 0u);
-		if(new_buttons != s.buttons)
-			CHIAKI_LOGI(bridge_log(), "webbridge: buttons 0x%08x -> 0x%08x", s.buttons, new_buttons);
-		s.buttons = new_buttons;
-		s.l2_state = (uint8_t)j.value("l2", 0);
-		s.r2_state = (uint8_t)j.value("r2", 0);
-		s.left_x = (int16_t)j.value("lx", 0);
-		s.left_y = (int16_t)j.value("ly", 0);
-		s.right_x = (int16_t)j.value("rx", 0);
-		s.right_y = (int16_t)j.value("ry", 0);
-		for(auto &touch : s.touches)
-			touch.id = -1;
-		if(j.contains("tp") && j["tp"].is_array())
-		{
-			size_t i = 0;
-			for(const auto &tp : j["tp"])
-			{
-				if(i >= CHIAKI_CONTROLLER_TOUCHES_MAX || !tp.is_array() || tp.size() < 3)
-					break;
-				s.touches[i].id = (int8_t)((int)tp[0] & 0x7f);
-				s.touches[i].x = (uint16_t)std::min<int>(std::max<int>((int)tp[1], 0), 1920);
-				s.touches[i].y = (uint16_t)std::min<int>(std::max<int>((int)tp[2], 0), 942);
-				i++;
-			}
-		}
-		chiaki_session_set_controller_state(&session, &s);
-	}
+		handle_controller_state(j);
 	else if(t == "mo")
-	{
-		std::lock_guard<std::mutex> lock(state_mutex);
-		ChiakiControllerState &s = controller_state;
-		s.gyro_x = j.value("gx", 0.0f);
-		s.gyro_y = j.value("gy", 0.0f);
-		s.gyro_z = j.value("gz", 0.0f);
-		s.accel_x = j.value("ax", 0.0f);
-		s.accel_y = j.value("ay", 1.0f);
-		s.accel_z = j.value("az", 0.0f);
-		s.orient_x = j.value("ox", 0.0f);
-		s.orient_y = j.value("oy", 0.0f);
-		s.orient_z = j.value("oz", 0.0f);
-		s.orient_w = j.value("ow", 1.0f);
-		chiaki_session_set_controller_state(&session, &s);
-	}
+		handle_motion(j);
 	else if(t == "idr")
 	{
-		request_idr();
+		std::lock_guard<std::mutex> lock(state_mutex);
+		const auto now = Clock::now();
+		if(started && now - last_idr_request >= kIdrMinInterval)
+		{
+			last_idr_request = now;
+			request_idr();
+		}
 	}
-	else if(t == "micOn")
-	{
-		set_mic_enabled(true);
-	}
-	else if(t == "micOff")
-	{
-		set_mic_enabled(false);
-	}
+	else if(t == "micOn" || t == "micOff")
+		note_dropped("microphone request (disabled)");
 	else if(t == "pin")
-	{
-		std::string pin = j.value("pin", "");
-		if(!pin.empty())
-			chiaki_session_set_login_pin(&session, (const uint8_t *)pin.data(), pin.size());
-	}
+		note_dropped("login PIN from client (disabled)");
+	else
+		note_dropped("unknown message type");
 }
 
-void ChiakiSource::set_mic_enabled(bool enabled)
+void ChiakiSource::handle_controller_state(const json &j)
 {
+	const auto b = j.find("b");
+	if(b == j.end() || !b->is_number_unsigned() || b->get<uint64_t>() > 0xffffffffu)
+	{
+		note_dropped("malformed controller state");
+		return;
+	}
+	double l2, r2, lx, ly, rx, ry;
+	if(!read_number(j, "l2", 0, l2) || !read_number(j, "r2", 0, r2)
+			|| !read_number(j, "lx", 0, lx) || !read_number(j, "ly", 0, ly)
+			|| !read_number(j, "rx", 0, rx) || !read_number(j, "ry", 0, ry))
+	{
+		note_dropped("malformed controller state");
+		return;
+	}
+
+	ChiakiControllerTouch touches[CHIAKI_CONTROLLER_TOUCHES_MAX];
+	for(auto &touch : touches)
+	{
+		touch.id = -1;
+		touch.x = 0;
+		touch.y = 0;
+	}
+	const auto tp = j.find("tp");
+	if(tp != j.end())
+	{
+		if(!tp->is_array() || tp->size() > CHIAKI_CONTROLLER_TOUCHES_MAX)
+		{
+			note_dropped("malformed touch list");
+			return;
+		}
+		size_t i = 0;
+		for(const auto &p : *tp)
+		{
+			if(!p.is_array() || p.size() != 3 || !p[0].is_number_integer() || !p[1].is_number() || !p[2].is_number()
+					|| !std::isfinite(p[1].get<double>()) || !std::isfinite(p[2].get<double>()))
+			{
+				note_dropped("malformed touch point");
+				return;
+			}
+			touches[i].id = (int8_t)(p[0].get<int64_t>() & 0x7f);
+			touches[i].x = (uint16_t)clampd(p[1].get<double>(), 0, 1920);
+			touches[i].y = (uint16_t)clampd(p[2].get<double>(), 0, 942);
+			i++;
+		}
+	}
+
+	const uint32_t requested = (uint32_t)b->get<uint64_t>();
+	uint32_t allowed_mask = kButtonsAlwaysAllowed;
+	if(allow_create)
+		allowed_mask |= CHIAKI_CONTROLLER_BUTTON_SHARE;
+	if(allow_options)
+		allowed_mask |= CHIAKI_CONTROLLER_BUTTON_OPTIONS;
+	if(allow_touchpad)
+		allowed_mask |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+	allowed_mask &= ~kButtonsNeverAllowed;
+	const uint32_t buttons = requested & allowed_mask;
+	const uint32_t blocked = requested & ~allowed_mask;
+
+	bool log_block = false;
+	unsigned block_count = 0;
+	uint32_t block_bits = 0;
+	{
+		std::lock_guard<std::mutex> lock(state_mutex);
+		if(!started)
+			return;
+		ChiakiControllerState &s = controller_state;
+		if(buttons != s.buttons)
+			CHIAKI_LOGD(bridge_log(), "webbridge: buttons 0x%08x -> 0x%08x", s.buttons, buttons);
+		s.buttons = buttons;
+		s.l2_state = (uint8_t)clampd(l2, 0, 255);
+		s.r2_state = (uint8_t)clampd(r2, 0, 255);
+		s.left_x = (int16_t)clampd(lx, -32768, 32767);
+		s.left_y = (int16_t)clampd(ly, -32768, 32767);
+		s.right_x = (int16_t)clampd(rx, -32768, 32767);
+		s.right_y = (int16_t)clampd(ry, -32768, 32767);
+		for(size_t i = 0; i < CHIAKI_CONTROLLER_TOUCHES_MAX; i++)
+			s.touches[i] = touches[i];
+		chiaki_session_set_controller_state(&session, &s);
+		const auto now = Clock::now();
+		last_controller_input = now;
+		neutral = false;
+		if(blocked)
+		{
+			blocked_since_log++;
+			blocked_bits_since_log |= blocked;
+			if(now - block_log_at >= kLogInterval)
+			{
+				block_log_at = now;
+				log_block = true;
+				block_count = blocked_since_log;
+				block_bits = blocked_bits_since_log;
+				blocked_since_log = 0;
+				blocked_bits_since_log = 0;
+			}
+		}
+	}
+	if(log_block)
+		CHIAKI_LOGW(bridge_log(), "webbridge: input filter blocked buttons 0x%x in %u message(s) "
+				"(PS=0x8000 Create=0x2000 Options=0x1000 Touchpad=0x4000)", block_bits, block_count);
+}
+
+void ChiakiSource::handle_motion(const json &j)
+{
+	double gx, gy, gz, ax, ay, az, ox, oy, oz, ow;
+	if(!read_number(j, "gx", 0, gx) || !read_number(j, "gy", 0, gy) || !read_number(j, "gz", 0, gz)
+			|| !read_number(j, "ax", 0, ax) || !read_number(j, "ay", 1, ay) || !read_number(j, "az", 0, az)
+			|| !read_number(j, "ox", 0, ox) || !read_number(j, "oy", 0, oy) || !read_number(j, "oz", 0, oz)
+			|| !read_number(j, "ow", 1, ow))
+	{
+		note_dropped("malformed motion");
+		return;
+	}
+	std::lock_guard<std::mutex> lock(state_mutex);
 	if(!started)
 		return;
-	std::lock_guard<std::mutex> lock(mic_mutex);
-	if(enabled)
+	ChiakiControllerState &s = controller_state;
+	s.gyro_x = (float)clampd(gx, -kGyroMax, kGyroMax);
+	s.gyro_y = (float)clampd(gy, -kGyroMax, kGyroMax);
+	s.gyro_z = (float)clampd(gz, -kGyroMax, kGyroMax);
+	s.accel_x = (float)clampd(ax, -kAccelMax, kAccelMax);
+	s.accel_y = (float)clampd(ay, -kAccelMax, kAccelMax);
+	s.accel_z = (float)clampd(az, -kAccelMax, kAccelMax);
+	s.orient_x = (float)clampd(ox, -1, 1);
+	s.orient_y = (float)clampd(oy, -1, 1);
+	s.orient_z = (float)clampd(oz, -1, 1);
+	s.orient_w = (float)clampd(ow, -1, 1);
+	chiaki_session_set_controller_state(&session, &s);
+}
+
+void ChiakiSource::note_dropped(const char *why)
+{
+	unsigned count;
 	{
-		if(!mic_connected)
-		{
-			chiaki_session_connect_microphone(&session);
-			mic_connected = true;
-		}
-		if(!mic_live)
-		{
-			// toggle_microphone takes the state being LEFT: true = "was
-			// muted" = unmute now (see ctrl_message_toggle_microphone)
-			chiaki_session_toggle_microphone(&session, true);
-			mic_live = true;
-			CHIAKI_LOGI(bridge_log(), "webbridge: microphone unmuted");
-		}
+		std::lock_guard<std::mutex> lock(state_mutex);
+		dropped_since_log++;
+		const auto now = Clock::now();
+		if(now - drop_log_at < kLogInterval)
+			return;
+		drop_log_at = now;
+		count = dropped_since_log;
+		dropped_since_log = 0;
 	}
-	else if(mic_live)
+	CHIAKI_LOGW(bridge_log(), "webbridge: input filter dropped %u message(s) (latest: %s)", count, why);
+}
+
+void ChiakiSource::deadman_loop()
+{
+	std::unique_lock<std::mutex> lock(deadman_mutex);
+	while(!deadman_stop)
 	{
-		chiaki_session_toggle_microphone(&session, false);
-		mic_live = false;
-		mic_pending.clear();
-		CHIAKI_LOGI(bridge_log(), "webbridge: microphone muted");
+		deadman_cv.wait_for(lock, kDeadmanTick, [this] { return deadman_stop; });
+		if(deadman_stop)
+			break;
+		bool log_it = false;
+		{
+			std::lock_guard<std::mutex> slock(state_mutex);
+			const auto now = Clock::now();
+			if(started && !neutral && now - last_controller_input >= deadman_timeout)
+			{
+				chiaki_controller_state_set_idle(&controller_state);
+				chiaki_session_set_controller_state(&session, &controller_state);
+				neutral = true;
+				if(now - deadman_log_at >= kDeadmanLogInterval)
+				{
+					deadman_log_at = now;
+					log_it = true;
+				}
+			}
+		}
+		if(log_it)
+			CHIAKI_LOGI(bridge_log(), "webbridge: dead-man: no controller input for %lld ms, controller set to neutral",
+					(long long)deadman_timeout.count());
+		haptics_release_check();
 	}
 }
 
-void ChiakiSource::handle_mic_pcm(const uint8_t *buf, size_t size)
+void ChiakiSource::stop_deadman()
 {
-	if(!started || !mic_live)
-		return;
-	std::lock_guard<std::mutex> lock(mic_mutex);
-	if(!opus_encoder_inited || !opus_encoder.opus_encoder)
-		return;
-
-	// Append incoming mono samples (drop a trailing odd byte, tolerate any
-	// chunking) and emit full 480-sample frames, duplicated to stereo for the
-	// encoder's 2-channel header.
-	const size_t samples = size / 2;
-	const int16_t *pcm = reinterpret_cast<const int16_t *>(buf);
-	mic_pending.insert(mic_pending.end(), pcm, pcm + samples);
-
-	constexpr size_t frame = 480;
-	size_t off = 0;
-	while(mic_pending.size() - off >= frame)
 	{
-		mic_stereo.resize(frame * 2);
-		for(size_t i = 0; i < frame; i++)
-		{
-			mic_stereo[i * 2] = mic_pending[off + i];
-			mic_stereo[i * 2 + 1] = mic_pending[off + i];
-		}
-		chiaki_opus_encoder_frame(mic_stereo.data(), &opus_encoder);
-		off += frame;
+		std::lock_guard<std::mutex> lock(deadman_mutex);
+		deadman_stop = true;
 	}
-	mic_pending.erase(mic_pending.begin(), mic_pending.begin() + off);
-	// Bound memory if the browser floods us faster than real time.
-	if(mic_pending.size() > 48000)
-		mic_pending.clear();
+	deadman_cv.notify_all();
+	if(deadman_thread.joinable())
+		deadman_thread.join();
 }

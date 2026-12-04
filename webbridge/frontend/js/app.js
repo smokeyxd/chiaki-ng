@@ -10,12 +10,18 @@ import { Signaling, api } from './signaling.js';
 import { RtcSession } from './webrtc.js';
 import { WsSession } from './ws-transport.js';
 import { VideoPipeline } from './video.js';
-import { InputManager, KEY_MAP, KEY_HELP_EXTRA } from './input.js';
+import { InputManager, KEY_MAP, KEY_HELP_EXTRA, RUMBLE_FILTERS } from './input.js';
+import { DualSenseRumble } from './dualsense.js';
+import { DualSenseHaptics } from './haptics.js';
 import { VirtualGamepad, isTouchDevice } from './virtual-gamepad.js';
 import { MicCapture } from './mic.js';
 import { toast, openModal, Hud, renderKeyHelp } from './ui.js';
 
 const $ = (id) => document.getElementById(id);
+async function enterFullscreen() {
+  await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+  navigator.keyboard?.lock?.(['Escape']).catch(() => {});
+}
 
 const SETTINGS_KEY = 'chiaki-web.settings';
 // Auto: prefer WebRTC (works via the libnice ICE backend + Cloudflare TURN,
@@ -31,6 +37,26 @@ const WEBRTC_FALLBACK_TIMEOUT_MS = 15000;
 let bridgeInfo = { wsPort: 9081 };
 /** @type {ActiveSession|null} */
 let session = null;
+const haptics = new DualSenseHaptics();
+const dualsense = new DualSenseRumble({
+  onChange: () => {
+    if (!dualsense.connected) haptics.stop();
+    if (session) session._onVibrationChange();
+  },
+  onError: (e) => session && session._onVibrationError(e),
+});
+
+const RUMBLE_FILTER_KEY = 'chiaki-web.rumbleFilter';
+let rumbleFilter = 'medium';
+try {
+  const saved = localStorage.getItem(RUMBLE_FILTER_KEY);
+  if (saved && Object.hasOwn(RUMBLE_FILTERS, saved)) rumbleFilter = saved;
+} catch (e) {}
+const isByte = (v) => Number.isInteger(v) && v >= 0 && v <= 255;
+const isEffect = (a) => Array.isArray(a) && a.length === 10 && a.every(isByte);
+const hex = (v) => '0x' + v.toString(16).padStart(2, '0');
+const LEVEL_BUCKETS = [[0, '0'], [23, '1-23'], [47, '24-47'], [79, '48-79'], [127, '80-127'], [255, '128+']];
+const levelBucket = (v) => LEVEL_BUCKETS.findIndex(([hi]) => v <= hi);
 
 /* ────────────────────────────── settings ────────────────────────────── */
 
@@ -259,7 +285,15 @@ class ActiveSession {
       onToggleHelp: () => this._toggleHelp(),
       onMenu: () => this._toggleMenu(),
       onUserGesture: () => this._onGesture(),
+      hidRumble: dualsense,
     });
+    this._applyRumbleGate();
+    haptics.frames = haptics.late = haptics.dropped = 0;
+    this._rumble = {
+      n: 0, nonZero: 0, max: [0, 0], loggedAt: 0, errors: 0, writes0: dualsense.writes,
+      hist: LEVEL_BUCKETS.map(() => 0), lvl: 0, since: 0, triggers: 0,
+    };
+    this._updateRumbleHud();
     this.vpad = new VirtualGamepad($('view-stream'), this.input);
 
     this._onVisibility = () => {
@@ -288,6 +322,9 @@ class ActiveSession {
 
     // Remote diagnostics: surface client-side errors in the bridge log.
     this.signaling.log('[client] ' + navigator.userAgent + ' | WebCodecs=' + !!window.VideoDecoder);
+    this.signaling.log('[vibration] at start: ' + this._rumbleOut()
+      + (DualSenseRumble.supported && !dualsense.connected ? ' (WebHID available, no DualSense connected)' : '')
+      + '; filter ' + rumbleFilter + (haptics.active ? '; full haptics on' : ''));
     this._onWindowError = (e) => {
       this.signaling.log('[client] error: ' + (e.message || (e.reason && (e.reason.stack || e.reason.message)) || 'unknown'));
     };
@@ -322,7 +359,7 @@ class ActiveSession {
 
     // Immersive mode: best-effort, silently tolerated failures (iOS).
     try {
-      await $('view-stream').requestFullscreen({ navigationUI: 'hide' });
+      await enterFullscreen();
     } catch (e) {
       /* not available / denied */
     }
@@ -480,6 +517,14 @@ class ActiveSession {
     switch (msg.t) {
       case 'rumble':
         this.input.rumble(msg);
+        this._updateRumbleHud();
+        this._noteRumble();
+        break;
+      case 'trigger':
+        this._onTrigger(msg);
+        break;
+      case 'haptics':
+        this._onHaptics(msg);
         break;
       case 'pinRequest':
         this._showPinDialog(!!msg.incorrect);
@@ -525,6 +570,175 @@ class ActiveSession {
     else this.vpad.hide();
   }
 
+  _rumbleOut() {
+    const out = this.input.rumbleOutput();
+    return out === 'WebHID' ? out + (dualsense.bluetooth ? ' (Bluetooth)' : ' (USB)') : out;
+  }
+
+  _updateRumbleHud() {
+    const [l, r] = this.input.lastRumble;
+    this.hud.setRumble({ count: this.input.rumbleCount, l, r, out: this._rumbleOut() });
+  }
+
+  _noteRumble() {
+    const st = this._rumble;
+    const [l, r] = this.input.rawRumble;
+    st.n++;
+    if (l || r) st.nonZero++;
+    st.max = [Math.max(st.max[0], l), Math.max(st.max[1], r)];
+    const now = Date.now();
+    if (st.since) st.hist[levelBucket(st.lvl)] += now - st.since;
+    st.lvl = Math.max(l, r);
+    st.since = now;
+    if (st.n === 1) this.signaling.log(`[rumble] first event ${l}/${r} -> ${this._rumbleOut()}`);
+    else if (now - st.loggedAt >= 30000) this._logRumble('so far');
+    else return;
+    st.loggedAt = now;
+  }
+
+  _logRumble(when) {
+    const st = this._rumble;
+    const hist = st.hist.slice();
+    if (st.since) hist[levelBucket(st.lvl)] += Date.now() - st.since;
+    const total = hist.reduce((a, b) => a + b, 0);
+    const time = total
+      ? '; time at raw level ' + LEVEL_BUCKETS.map(([, name], i) => `${name}:${Math.round((hist[i] * 100) / total)}%`).join(' ')
+      : '';
+    this.signaling.log(`[rumble] ${when}: ${st.n} events, ${st.nonZero} non-zero, max ${st.max[0]}/${st.max[1]}`
+      + ` -> ${this._rumbleOut()}; WebHID writes ${dualsense.writes - st.writes0}, failed ${st.errors}`
+      + `; trigger effects ${st.triggers}; filter ${rumbleFilter}${time}`
+      + (haptics.active || haptics.frames ? `; haptics frames ${haptics.frames}, late ${haptics.late}, dropped ${haptics.dropped}` : ''));
+  }
+
+  _onHaptics(msg) {
+    if (!haptics.active || typeof msg.d !== 'string' || msg.d.length > 1024) return;
+    let bytes;
+    try {
+      bytes = Uint8Array.from(atob(msg.d), (c) => c.charCodeAt(0));
+    } catch (e) {
+      return;
+    }
+    if (haptics.play(bytes) && haptics.frames === 1) {
+      this.signaling.log(`[haptics] first frame, ${bytes.length} bytes -> ${haptics.label}`);
+    }
+  }
+
+  _applyRumbleGate() {
+    this.input.setRumbleGate(haptics.active ? 255 : RUMBLE_FILTERS[rumbleFilter]);
+  }
+
+  async _toggleHaptics() {
+    if (haptics.active) {
+      haptics.stop();
+      this._applyRumbleGate();
+      this.signaling.log('[haptics] off, back to rumble');
+      return;
+    }
+    toast('Chrome may ask for the microphone: only so the page can play on the controller. Nothing is recorded.');
+    try {
+      await haptics.start();
+    } catch (e) {
+      this.signaling.log(`[haptics] could not start: ${e.name}: ${e.message}`);
+      toast('Full haptics unavailable: ' + e.message, 'error');
+      return;
+    }
+    this._applyRumbleGate();
+    this.signaling.log(`[haptics] on: ${haptics.label}, audio ${haptics.ctx.state}`);
+    toast('Full haptics on');
+  }
+
+  _onTrigger(msg) {
+    if (!isByte(msg.lt) || !isByte(msg.rt) || !isEffect(msg.l) || !isEffect(msg.r)
+        || (msg.i !== undefined && !isByte(msg.i))) return;
+    if (this._rumble.triggers++ === 0) {
+      this.signaling.log(`[trigger] first effect: left mode ${hex(msg.lt)}, right mode ${hex(msg.rt)}`
+        + ` -> ${dualsense.connected ? this._rumbleOut() : 'none'}`);
+    }
+    dualsense.setTriggers(msg.lt, msg.l, msg.rt, msg.r, msg.i || 0);
+  }
+
+  _onVibrationChange() {
+    this._applyRumbleGate();
+    this._updateRumbleHud();
+    this.signaling.log('[vibration] ' + (dualsense.connected
+      ? 'DualSense connected over ' + (dualsense.bluetooth ? 'Bluetooth' : 'USB')
+      : 'DualSense disconnected'));
+  }
+
+  _onVibrationError(e) {
+    if (this._rumble.errors++ === 0) {
+      this.signaling.log('[vibration] WebHID write failed: ' + (e ? `${e.name}: ${e.message}` : 'unknown'));
+    }
+  }
+
+  _bindVibrationButton() {
+    const btn = $('menu-vibration');
+    const forgetBtn = $('menu-vibration-forget');
+    const filterBtn = $('menu-vibration-filter');
+    filterBtn.textContent = 'Vibration filter: ' + rumbleFilter;
+    filterBtn.onclick = () => {
+      const names = Object.keys(RUMBLE_FILTERS);
+      rumbleFilter = names[(names.indexOf(rumbleFilter) + 1) % names.length];
+      try {
+        localStorage.setItem(RUMBLE_FILTER_KEY, rumbleFilter);
+      } catch (e) {}
+      this._applyRumbleGate();
+      filterBtn.textContent = 'Vibration filter: ' + rumbleFilter;
+      const gate = RUMBLE_FILTERS[rumbleFilter];
+      this.signaling.log(`[vibration] filter: ${rumbleFilter} (${gate ? 'cuts raw levels up to ' + gate : 'nothing cut'})`);
+    };
+    filterBtn.classList.toggle('hidden', haptics.active);
+    btn.disabled = !DualSenseRumble.supported;
+    forgetBtn.classList.toggle('hidden', !dualsense.connected);
+    forgetBtn.onclick = null;
+    if (!DualSenseRumble.supported) {
+      btn.textContent = 'Vibration: needs Chrome or Edge';
+      btn.onclick = null;
+    } else if (dualsense.connected) {
+      const usbHaptics = !dualsense.bluetooth && DualSenseHaptics.supported;
+      if (!usbHaptics) btn.textContent = 'Vibration: on (' + (dualsense.bluetooth ? 'Bluetooth' : 'USB') + '), test buzz';
+      else if (haptics.active) btn.textContent = 'Vibration: full haptics (USB), tap for rumble';
+      else btn.textContent = 'Vibration: rumble (USB), tap for full haptics';
+      btn.onclick = async () => {
+        this.closeMenu();
+        if (usbHaptics) await this._toggleHaptics();
+        else this._testBuzz();
+      };
+      forgetBtn.onclick = async () => {
+        this.closeMenu();
+        try {
+          await dualsense.forget();
+          toast('Controller forgotten');
+        } catch (e) {
+          toast('Could not forget the controller: ' + e.message, 'error');
+        }
+      };
+    } else {
+      btn.textContent = 'Vibration: connect DualSense';
+      btn.onclick = async () => {
+        this.closeMenu();
+        try {
+          if (await dualsense.connect()) {
+            toast('DualSense connected for vibration');
+            this._testBuzz();
+          } else this.signaling.log('[vibration] picker closed without a controller');
+        } catch (e) {
+          toast('Could not connect the controller: ' + e.message, 'error');
+          this.signaling.log('[vibration] connect failed: ' + e.message);
+        }
+      };
+    }
+  }
+
+  _testBuzz() {
+    this.signaling.log('[vibration] test buzz');
+    dualsense.set(160, 160);
+    setTimeout(() => {
+      const [l, r] = this.input.lastRumble;
+      dualsense.set(l, r);
+    }, 400);
+  }
+
   _onGesture() {
     if (this.rtc) this.rtc.resumeAudio();
   }
@@ -551,6 +765,7 @@ class ActiveSession {
       this._toggleMic();
       this.closeMenu();
     };
+    this._bindVibrationButton();
     const onWs = this.rtc && this.rtc.isWs;
     $('menu-transport').textContent = 'Transport: ' + (onWs ? 'WebSocket' : 'WebRTC');
     // WebRTC→WS is a live swap; going back would need full renegotiation, so
@@ -570,7 +785,7 @@ class ActiveSession {
     $('menu-fullscreen').onclick = async () => {
       try {
         if (document.fullscreenElement) await document.exitFullscreen();
-        else await $('view-stream').requestFullscreen({ navigationUI: 'hide' });
+        else await enterFullscreen();
       } catch (e) {
         /* unsupported */
       }
@@ -628,7 +843,9 @@ class ActiveSession {
     if (this.closePin) this.closePin();
     $('modal-help').classList.remove('modal-open');
 
+    this._logRumble('session end');
     this.input.detach();
+    dualsense.clearTriggers();
     this.vpad.destroy();
     if (this.mic && this.mic.running) this.mic.stop();
     if (this.pipeline) this.pipeline.destroy();
@@ -691,6 +908,12 @@ async function init() {
 
   bindSettingsPanel();
   renderKeyHelp(KEY_MAP, KEY_HELP_EXTRA);
+
+  dualsense.reconnect().catch(() => {});
+  window.addEventListener('pagehide', () => {
+    dualsense.set(0, 0);
+    dualsense.clearTriggers();
+  });
 
   $('btn-refresh').addEventListener('click', refreshHosts);
   $('btn-register-new').addEventListener('click', () => openRegisterDialog());

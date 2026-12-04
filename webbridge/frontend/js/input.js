@@ -103,22 +103,23 @@ function domAxis(a, b) {
   return Math.abs(b) > Math.abs(a) ? b : a;
 }
 
+export const RUMBLE_FILTERS = { off: 0, light: 24, medium: 48, strong: 80 };
+const filterLevel = (v, gate) => (v <= gate ? 0 : Math.round(((v - gate) * 255) / (255 - gate)));
+
 export class InputManager {
-  /**
-   * @param {{
-   *   send: (msg: object) => void,
-   *   onGamepadActive?: (active: boolean) => void,
-   *   onToggleHelp?: () => void,
-   *   onMenu?: () => void,
-   *   onUserGesture?: () => void,
-   * }} opts
-   */
   constructor(opts) {
     this.send = opts.send;
     this.onGamepadActive = opts.onGamepadActive || (() => {});
     this.onToggleHelp = opts.onToggleHelp || (() => {});
     this.onMenu = opts.onMenu || (() => {});
     this.onUserGesture = opts.onUserGesture || (() => {});
+
+    this.hidRumble = opts.hidRumble || null;
+    this.rumbleCount = 0;
+    this.lastRumble = [0, 0];
+    this.rawRumble = [0, 0];
+    this.rumbleGate = 0;
+    this._lastHaptic = false;
 
     /** @type {Set<string>} pressed KeyboardEvent.code values */
     this.keys = new Set();
@@ -179,6 +180,10 @@ export class InputManager {
       this._el = null;
     }
     this.keys.clear();
+    if (this.lastRumble[0] || this.lastRumble[1]) this._playRumble(0, 0);
+    this.lastRumble = [0, 0];
+    this.rawRumble = [0, 0];
+    this._lastHaptic = false;
   }
 
   /* ── keyboard ── */
@@ -187,7 +192,7 @@ export class InputManager {
     this.onUserGesture();
     if (e.code === 'Escape') {
       e.preventDefault();
-      this.onMenu();
+      if (!e.repeat) this.onMenu();
       return;
     }
     if (e.code === 'F1' || (e.key === '?' && !e.repeat)) {
@@ -330,26 +335,65 @@ export class InputManager {
 
     const json = JSON.stringify(state);
     const now = performance.now();
-    if (json !== this._lastSentJson || now - this._lastSentAt >= 200) {
+    const held = state.b !== 0 || state.l2 !== 0 || state.r2 !== 0 || state.lx !== 0
+      || state.ly !== 0 || state.rx !== 0 || state.ry !== 0 || state.tp !== undefined;
+    const keepaliveMs = held ? 50 : 200;
+    if (json !== this._lastSentJson || now - this._lastSentAt >= keepaliveMs) {
       this._lastSentJson = json;
       this._lastSentAt = now;
       this.send(state);
     }
   }
 
-  /**
-   * Bridge rumble → Gamepad vibration.
-   * @param {{l?: number, r?: number}} msg — 0..255 per motor
-   */
   rumble(msg) {
+    const l = Math.max(0, Math.min(255, msg.l | 0));
+    const r = Math.max(0, Math.min(255, msg.r | 0));
+    this.rumbleCount++;
+    this.rawRumble = [l, r];
+    this._lastHaptic = !!msg.h;
+    if (this._lastHaptic) {
+      this._applyGate();
+      return;
+    }
+    this.lastRumble = [l, r];
+    this._playRumble(l, r);
+  }
+
+  setRumbleGate(gate) {
+    this.rumbleGate = gate;
+    if (this._lastHaptic) this._applyGate();
+  }
+
+  _applyGate() {
+    const [l, r] = this.rawRumble.map((v) => filterLevel(v, this.rumbleGate));
+    if (l === this.lastRumble[0] && r === this.lastRumble[1]) return;
+    this.lastRumble = [l, r];
+    this._playRumble(l, r);
+  }
+
+  rumbleOutput() {
+    if (this.hidRumble && this.hidRumble.connected) return 'WebHID';
+    const gp = this._anyStandardPad();
+    return gp && gp.vibrationActuator ? 'Gamepad API' : 'none';
+  }
+
+  _playRumble(l, r) {
+    if (this.hidRumble && this.hidRumble.connected) {
+      this.hidRumble.set(l, r);
+      return;
+    }
     const gp = this._anyStandardPad();
     if (!gp || !gp.vibrationActuator) return;
+    const act = gp.vibrationActuator;
     try {
-      gp.vibrationActuator.playEffect('dual-rumble', {
-        duration: 200,
-        strongMagnitude: Math.min(1, (msg.l || 0) / 255),
-        weakMagnitude: Math.min(1, (msg.r || 0) / 255),
-      });
+      const p = !l && !r && act.reset
+        ? act.reset()
+        : act.playEffect('dual-rumble', {
+          duration: 5000,
+          strongMagnitude: l / 255,
+          weakMagnitude: r / 255,
+        });
+      if (p && p.catch) p.catch(() => {});
     } catch (e) {
       /* actuator type unsupported */
     }

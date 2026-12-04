@@ -158,3 +158,82 @@ Bridge → browser:
 - `{ "t": "pinRequest", "incorrect": bool }` — show PIN dialog
 - `{ "t": "nickname", "name" }`
 - `{ "t": "stats", ... }` (periodic, informational)
+
+## Hardened fork (gta6): differences from the above
+
+This fork fronts the bridge with a home agent and a gateway, and changes
+the contract as follows:
+
+- HTTP and signaling bind to loopback only (`--bind` must be 127.x.y.z or
+  `::1`). Every HTTP route checks `Host` (loopback authority) and `Origin`
+  (allowlist). POST/PUT/PATCH/DELETE require `Content-Type:
+  application/json`. Signaling sockets need exactly one `Host` header and,
+  when an `Origin` is sent, an allowlisted one; others are closed.
+  libdatachannel does not expose the `Host` value on the signaling socket,
+  so the `Origin` check is what stops browsers there. HTTP serves one
+  request per connection (`Connection: close`).
+- Switches (`CHIAKI_ALLOW_*`, `CHIAKI_DEV_NO_TICKETS`, `CHIAKI_FORCE_RELAY`)
+  accept only 1/true/yes/on or 0/false/no/off; any other value stops the
+  bridge from starting.
+- `CHIAKI_WEB_TOKEN` (at least 32 characters, only `A-Z a-z 0-9 - _`) is
+  required. `start` must carry `"token"`, and also `"ticket"`, a one-time
+  Ed25519 ticket from the gateway (next item). Tickets are off only when
+  `CHIAKI_TICKET_PUBKEY` is unset or empty and `CHIAKI_DEV_NO_TICKETS` is
+  on (LAN tests only); otherwise, with no key, the bridge does not start.
+  A missing or wrong token or ticket gets the reply
+  `{ "type": "quit", "reason": "unauthorized", "error": true }`.
+- A ticket is `v1.<payload>.<signature>`, at most 1024 bytes, with both
+  parts in base64url without padding. The payload is a JSON object with
+  the strings `aud`, `sub` and `nonce` and the integers `iat` and `exp`
+  (Unix seconds). The signature is the 64-byte Ed25519 signature over the
+  ASCII text `chiaki-ticket-v1.` followed by the payload as sent (still in
+  base64url), checked with `CHIAKI_TICKET_PUBKEY`: the raw 32-byte public
+  key as 64 hex or 43 base64url characters (a JWK's `x`). The bridge
+  accepts a ticket only if `aud` equals `CHIAKI_TICKET_AUD` (default
+  `chiaki-webbridge`), `sub` is 1-32 digits, `nonce` is 22-64 base64url
+  characters, `exp` is after `iat` by at most 60 s, `iat` is at most 10 s
+  ahead of the bridge's clock and `exp` at most 10 s behind it, and the
+  nonce was not used in the last 10 minutes (up to 4096 are kept; while
+  that is full, tickets are refused). A ticket is used up even if the
+  session then fails to start. Tickets whose `iat` is at most 11 s after
+  the bridge (re)started are refused (no replay across restarts): the
+  gateway must mint them at least 12 s after the bridge is listening,
+  longer if its clock is behind the bridge's, and holding back an earlier
+  ticket does not help.
+- `"demo": true` only works in builds with `CHIAKI_WEBBRIDGE_DEMO=ON`
+  (default OFF). `"transport": "ws"` and `switchTransport` only work with
+  `CHIAKI_ALLOW_WS_TRANSPORT=1`. Without it, `switchTransport` ends the
+  session with `quit "ws transport disabled"`.
+- Input DC, enforced by the bridge: PS is never forwarded. Create/Share,
+  Options and the touchpad click are forwarded only with
+  `CHIAKI_ALLOW_CREATE=1` / `CHIAKI_ALLOW_OPTIONS=1` /
+  `CHIAKI_ALLOW_TOUCHPAD=1`. Unknown bits are
+  dropped. Values are clamped. Messages over 1 KiB, malformed messages
+  and floods (more than 300 msgs/s, burst 60) are dropped, and `idr` is
+  limited to one every 500 ms. With no `cs` for `CHIAKI_DEADMAN_MS`
+  (default 300 ms) the controller goes back to neutral, so clients must
+  keep re-sending state: every 50 ms while anything is held, as the stock
+  client does (200 ms when idle).
+- No microphone: `micOn`/`micOff` and mic PCM (DC "mic", ws channel 0x03)
+  are discarded.
+- No client login PIN: `pin` is discarded, and if the console asks for a
+  login PIN the session ends with a `quit` instead of a `pinRequest`.
+- In DualSense mode (the default; `CHIAKI_REPORT_DS4=1` reports a
+  DualShock 4) the bridge turns the console's haptics into `rumble` with
+  `"h": 1`, one level for both motors. A level is held until the next one,
+  and 0 follows once no haptics arrive for 150 ms. The page cuts quiet levels
+  of these (stream menu, Vibration filter) and plays plain `rumble` as sent.
+- Each haptics frame also goes to the page raw, as
+  `{ "t": "haptics", "d": "<base64>" }`: 10 ms of 3 kHz stereo s16le as the
+  console sent it (none while the console has vibration off). With full
+  haptics on (stream menu, DualSense on USB), the page plays these on the
+  controller's haptics channels (3 and 4 of its sound output) and cuts the
+  `"h": 1` rumble meanwhile.
+- Also in DualSense mode, adaptive trigger effects reach the page as
+  `{ "t": "trigger", "lt": 0-255, "l": [10 × 0-255], "rt": 0-255,
+  "r": [10 × 0-255], "i": 0-255 }`: per trigger the mode and parameters
+  the console sent, and in `i` the console's trigger and vibration
+  intensity settings as the controller's power-reduction byte (values as
+  in the desktop app). None are sent while the console has trigger effects
+  off. The page writes them to a DualSense on WebHID and releases both
+  triggers (mode 0x05) when the session ends or the page closes.

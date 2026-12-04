@@ -5,11 +5,15 @@
 #include "config.hpp"
 #include "source.hpp"
 
-#include <chiaki/opusencoder.h>
 #include <chiaki/session.h>
 
+#include <nlohmann/json.hpp>
+
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 
 // Runs a real Remote Play session against a registered console and adapts
 // libchiaki's callbacks to the SourceSink interface.
@@ -22,16 +26,27 @@ public:
 	bool start(SourceSink sink, std::string &error) override;
 	void stop() override;
 	void request_idr() override;
+	void request_idr_locked() override;
 	void handle_input(const std::string &json) override;
-	void handle_mic_pcm(const uint8_t *buf, size_t size) override;
 
 	bool hevc() const { return profile.hevc; }
 
 private:
+	using Clock = std::chrono::steady_clock;
+
 	static bool video_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
 	static void audio_header_cb(ChiakiAudioHeader *header, void *user);
 	static void audio_frame_cb(uint8_t *buf, size_t buf_size, void *user);
+	static void haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user);
 	static void event_cb(ChiakiEvent *event, void *user);
+
+	void handle_controller_state(const nlohmann::json &j);
+	void handle_motion(const nlohmann::json &j);
+	void note_dropped(const char *why);
+	void deadman_loop();
+	void stop_deadman();
+	void haptics_release_check();
+	void send_haptic_rumble(uint8_t level);
 
 	ConsoleConfig console;
 	StreamProfile profile;
@@ -39,6 +54,7 @@ private:
 
 	ChiakiSession session{};
 	ChiakiAudioSink audio_sink{};
+	ChiakiAudioSink haptics_sink{};
 	bool session_inited = false;
 	std::atomic<bool> started{false};
 	// cached SPS/PPS(/VPS) with start codes; written and read only on the
@@ -47,17 +63,44 @@ private:
 
 	SourceSink sink;
 
+	bool allow_create = false;
+	bool allow_options = false;
+	bool allow_touchpad = false;
+	std::chrono::milliseconds deadman_timeout{300};
+	bool report_ds4 = false;
+
 	std::mutex state_mutex;
 	ChiakiControllerState controller_state{};
+	Clock::time_point last_controller_input{};
+	bool neutral = true;
+	double bucket_tokens = 0;
+	Clock::time_point bucket_last{};
+	Clock::time_point last_idr_request{};
+	Clock::time_point drop_log_at{};
+	unsigned dropped_since_log = 0;
+	Clock::time_point block_log_at{};
+	unsigned blocked_since_log = 0;
+	uint32_t blocked_bits_since_log = 0;
+	Clock::time_point deadman_log_at{};
 
-	void set_mic_enabled(bool enabled);
+	std::thread deadman_thread;
+	std::mutex deadman_mutex;
+	std::condition_variable deadman_cv;
+	bool deadman_stop = false;
 
-	// microphone: browser PCM -> lib Opus encoder -> audio sender
-	ChiakiOpusEncoder opus_encoder{};
-	bool opus_encoder_inited = false;
-	std::mutex mic_mutex;
-	bool mic_connected = false;      // connect_microphone sent
-	std::atomic<bool> mic_live{false}; // unmuted & accepting PCM
-	std::vector<int16_t> mic_pending; // mono samples not yet framed
-	std::vector<int16_t> mic_stereo;  // scratch: mono -> interleaved stereo
+	std::mutex haptic_mutex;
+	uint32_t haptic_sum = 0;
+	unsigned haptic_count = 0;
+	uint8_t haptic_level = 0;
+	Clock::time_point haptic_last_frame{};
+
+	std::atomic<uint8_t> trigger_nibble{0};
+	std::atomic<uint8_t> rumble_nibble{0};
+	std::atomic<bool> triggers_off{false};
+	std::atomic<bool> haptics_off{false};
+
+	std::atomic<unsigned> rumble_events{0};
+	std::atomic<unsigned> haptic_frames{0};
+	std::atomic<unsigned> haptic_levels_sent{0};
+	std::atomic<unsigned> trigger_effects{0};
 };

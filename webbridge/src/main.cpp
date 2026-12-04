@@ -10,10 +10,20 @@ void relay_init_logging(bool verbose);
 
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include <condition_variable>
 #include <mutex>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 static std::mutex quit_mutex;
 static std::condition_variable quit_cv;
@@ -26,6 +36,17 @@ static void sig_handler(int)
 		quit = true;
 	}
 	quit_cv.notify_all();
+}
+
+static void set_env_if_unset(const char *name, const char *value)
+{
+	if(std::getenv(name))
+		return;
+#ifdef _WIN32
+	_putenv_s(name, value);
+#else
+	setenv(name, value, 0);
+#endif
 }
 
 // Minimal dotenv: KEY=VALUE lines, '#' comments; does not override existing
@@ -57,10 +78,37 @@ static void load_dotenv(const std::string &path)
 			v[vl - 1] = '\0';
 			v++;
 		}
-		setenv(s, v, 0);
+		set_env_if_unset(s, v);
 	}
 	fclose(f);
 	printf("loaded environment from %s\n", path.c_str());
+}
+
+static bool is_loopback_literal(const std::string &addr)
+{
+	if(addr == "::1")
+		return true;
+	int parts = 0;
+	unsigned first = 0;
+	size_t i = 0;
+	for(;;)
+	{
+		const size_t start = i;
+		unsigned v = 0;
+		while(i < addr.size() && addr[i] >= '0' && addr[i] <= '9' && i - start < 3)
+			v = v * 10 + (unsigned)(addr[i++] - '0');
+		if(i == start || v > 255)
+			return false;
+		if(parts == 0)
+			first = v;
+		parts++;
+		if(i == addr.size())
+			break;
+		if(addr[i] != '.' || parts == 4)
+			return false;
+		i++;
+	}
+	return parts == 4 && first == 127;
 }
 
 static void usage(const char *argv0)
@@ -68,9 +116,11 @@ static void usage(const char *argv0)
 	printf("usage: %s [options]\n"
 			"  --http-port <port>   HTTP port for frontend + REST (default 9080)\n"
 			"  --ws-port <port>     signaling WebSocket port (default 9081)\n"
-			"  --bind <addr>        bind address (default 0.0.0.0)\n"
+			"  --bind <addr>        loopback bind address (default 127.0.0.1; anything\n"
+			"                       other than 127.x.y.z or ::1 is refused)\n"
 			"  --frontend <dir>     static frontend directory (default: ./frontend next to binary)\n"
-			"  --config <file>      config path (default ~/.config/chiaki-web/config.json)\n"
+			"  --config <file>      config path (default ~/.config/chiaki-web/config.json,\n"
+			"                       %%APPDATA%%\\chiaki-web\\config.json on Windows)\n"
 			"  --env <file>         dotenv file (default: ./.env, then <binary dir>/.env)\n"
 			"  --verbose            debug logging\n",
 			argv0);
@@ -113,6 +163,13 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if(!is_loopback_literal(options.bind_address))
+	{
+		fprintf(stderr, "refusing to bind to \"%s\": only loopback addresses (127.x.y.z, ::1) are allowed\n",
+				options.bind_address.c_str());
+		return 1;
+	}
+
 	ChiakiErrorCode err = chiaki_lib_init();
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
@@ -125,6 +182,22 @@ int main(int argc, char **argv)
 	// directory containing the binary (for default frontend dir and .env)
 	std::string bin_dir;
 	{
+#ifdef _WIN32
+		char self[MAX_PATH * 4];
+		DWORD n = GetModuleFileNameA(nullptr, self, (DWORD)sizeof(self));
+		if(n > 0 && n < sizeof(self))
+		{
+			self[n] = '\0';
+			char *slash = strrchr(self, '\\');
+			if(char *fwd = strrchr(self, '/'); fwd && (!slash || fwd > slash))
+				slash = fwd;
+			if(slash)
+			{
+				*slash = '\0';
+				bin_dir = self;
+			}
+		}
+#else
 		char self[4096];
 		ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
 		if(n > 0)
@@ -136,6 +209,7 @@ int main(int argc, char **argv)
 				bin_dir = self;
 			}
 		}
+#endif
 	}
 	if(options.frontend_dir == "frontend" && !bin_dir.empty())
 		options.frontend_dir = bin_dir + "/frontend";
@@ -158,7 +232,11 @@ int main(int argc, char **argv)
 
 	signal(SIGINT, sig_handler);
 	signal(SIGTERM, sig_handler);
+#ifdef _WIN32
+	signal(SIGBREAK, sig_handler);
+#else
 	signal(SIGPIPE, SIG_IGN);
+#endif
 
 	CHIAKI_LOGI(bridge_log(), "webbridge: ready — open http://localhost:%u/", options.http_port);
 	{

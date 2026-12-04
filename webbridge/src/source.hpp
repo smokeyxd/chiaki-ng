@@ -31,6 +31,7 @@ public:
 	virtual void stop() = 0;
 	// Ask the source to produce a recovery keyframe soon.
 	virtual void request_idr() = 0;
+	virtual void request_idr_locked() { request_idr(); }
 	// Input-DC JSON from the browser ("cs", "mo", "pin", "micOn", ...).
 	virtual void handle_input(const std::string &json) = 0;
 	// Microphone PCM from the browser: 48 kHz mono s16le, any whole number of

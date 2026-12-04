@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include "relay.hpp"
+#include "envflag.hpp"
 #include "log.hpp"
 
 #include <rtc/global.hpp>
@@ -146,7 +147,7 @@ void Relay::setup()
 	// Diagnostics/last-resort: CHIAKI_FORCE_RELAY=1 makes the bridge use only
 	// TURN-relayed candidates (mirrors the browser's iceTransportPolicy:relay),
 	// which is the path that survives UDP-hostile networks on both ends.
-	if(const char *fr = std::getenv("CHIAKI_FORCE_RELAY"); fr && *fr && *fr != '0')
+	if(env_flag_on("CHIAKI_FORCE_RELAY"))
 	{
 		cfg.iceTransportPolicy = rtc::TransportPolicy::Relay;
 		CHIAKI_LOGI(bridge_log(), "webbridge: forcing relay-only ICE transport");

@@ -3,13 +3,83 @@
 #include "discoverymgr.hpp"
 #include "log.hpp"
 
+#ifdef _WIN32
+#include <iphlpapi.h>
+#else
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#endif
 
 #include <cstdlib>
 #include <cstring>
+
+#ifdef _WIN32
+static void collect_broadcast_addrs(std::vector<struct sockaddr_storage> &out)
+{
+	ULONG size = 16 * 1024;
+	std::vector<unsigned char> buf;
+	ULONG ret = ERROR_BUFFER_OVERFLOW;
+	for(int attempt = 0; attempt < 3 && ret == ERROR_BUFFER_OVERFLOW; attempt++)
+	{
+		buf.resize(size);
+		ret = GetAdaptersAddresses(AF_INET,
+				GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME,
+				nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data()), &size);
+	}
+	if(ret != NO_ERROR)
+	{
+		CHIAKI_LOGW(bridge_log(), "webbridge: GetAdaptersAddresses failed (%lu)", (unsigned long)ret);
+		return;
+	}
+	for(auto *a = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data()); a; a = a->Next)
+	{
+		if(a->OperStatus != IfOperStatusUp)
+			continue;
+		if(a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211)
+			continue;
+		for(auto *u = a->FirstUnicastAddress; u; u = u->Next)
+		{
+			if(!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET)
+				continue;
+			const ULONG prefix = u->OnLinkPrefixLength;
+			if(prefix == 0 || prefix > 30)
+				continue;
+			const auto *sin = reinterpret_cast<const struct sockaddr_in *>(u->Address.lpSockaddr);
+			const uint32_t ip = ntohl(sin->sin_addr.s_addr);
+			const uint32_t mask = 0xffffffffu << (32 - prefix);
+			struct sockaddr_in bcast = {};
+			bcast.sin_family = AF_INET;
+			bcast.sin_addr.s_addr = htonl((ip & mask) | ~mask);
+			struct sockaddr_storage ss = {};
+			memcpy(&ss, &bcast, sizeof(bcast));
+			out.push_back(ss);
+		}
+	}
+}
+#else
+// per-interface directed broadcasts (mirrors the Qt GUI)
+static void collect_broadcast_addrs(std::vector<struct sockaddr_storage> &out)
+{
+	struct ifaddrs *ifs = nullptr;
+	if(getifaddrs(&ifs) != 0)
+		return;
+	for(struct ifaddrs *cur = ifs; cur; cur = cur->ifa_next)
+	{
+		if(!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET)
+			continue;
+		if((cur->ifa_flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK | IFF_BROADCAST)) != (IFF_UP | IFF_RUNNING | IFF_BROADCAST))
+			continue;
+		if(!cur->ifa_broadaddr)
+			continue;
+		struct sockaddr_storage ss = {};
+		memcpy(&ss, cur->ifa_broadaddr, sizeof(struct sockaddr_in));
+		out.push_back(ss);
+	}
+	freeifaddrs(ifs);
+}
+#endif
 
 DiscoveryManager::DiscoveryManager() = default;
 
@@ -61,26 +131,9 @@ bool DiscoveryManager::start(const std::vector<std::string> &extra_unicast)
 	options.cb = discovery_cb;
 	options.cb_user = this;
 
-	// per-interface directed broadcasts (mirrors the Qt GUI)
 	static std::vector<struct sockaddr_storage> broadcast_addrs;
 	broadcast_addrs.clear();
-	struct ifaddrs *ifs = nullptr;
-	if(getifaddrs(&ifs) == 0)
-	{
-		for(struct ifaddrs *cur = ifs; cur; cur = cur->ifa_next)
-		{
-			if(!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET)
-				continue;
-			if((cur->ifa_flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK | IFF_BROADCAST)) != (IFF_UP | IFF_RUNNING | IFF_BROADCAST))
-				continue;
-			if(!cur->ifa_broadaddr)
-				continue;
-			struct sockaddr_storage ss = {};
-			memcpy(&ss, cur->ifa_broadaddr, sizeof(struct sockaddr_in));
-			broadcast_addrs.push_back(ss);
-		}
-		freeifaddrs(ifs);
-	}
+	collect_broadcast_addrs(broadcast_addrs);
 	for(const auto &host : extra_unicast)
 	{
 		struct sockaddr_in sin = {};
