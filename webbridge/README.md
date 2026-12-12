@@ -36,9 +36,12 @@ cpp-httplib — are fetched and pinned at configure time via CMake
 `FetchContent` (network access needed on first configure), not vendored.
 
 ```
+git submodule update --init third-party/nanopb third-party/jerasure \
+    third-party/gf-complete third-party/curl
 cmake -B build -G Ninja \
     -DCHIAKI_ENABLE_WEBBRIDGE=ON \
     -DCHIAKI_ENABLE_GUI=OFF -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_TESTS=OFF \
+    -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF \
     -DCHIAKI_USE_SYSTEM_CURL=ON
 ninja -C build chiaki-webbridge
 ```
@@ -125,6 +128,9 @@ v0.25.0 with libnice 0.1.24):
 git -C libdatachannel apply /path/to/webbridge/libdatachannel-libnice.patch
 cmake -S libdatachannel -B build -DUSE_NICE=ON
 ```
+
+With MSYS2 also `-DCMAKE_C_FLAGS=-UNOMINMAX -DENABLE_WARNINGS_AS_ERRORS=OFF
+-DNO_EXAMPLES=ON -DNO_TESTS=ON`.
 
 It fixes two things:
 

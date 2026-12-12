@@ -131,6 +131,10 @@ carry codec parameter sets (SPS/PPS, +VPS for HEVC) — parameter sets may also
 arrive as a standalone AU when the stream reconfigures; frontend feeds
 everything to VideoDecoder in Annex-B form.
 
+Slow lines: with more than 256 KB waiting in the bridge, frames are skipped
+until that has drained and a new keyframe came. A skipped frame gets no
+frameId, so there is no gap.
+
 Loss handling: if the frontend observes a frameId gap or a decode error, it
 sends `{ "t": "idr" }` on the input DC; the bridge answers by failing the next
 video sample callback once, which makes the console send a recovery keyframe.

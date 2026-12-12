@@ -21,8 +21,9 @@ static uint32_t now_ms32()
 static void discard(rtc::message_variant) {}
 
 // Route libdatachannel/libjuice logs (ICE candidate gathering, TURN
-// allocation, DTLS) into the bridge log. Call once; honors --verbose.
-void relay_init_logging(bool verbose)
+// allocation, DTLS) into the bridge log, and size the library's send buffer.
+// Call once, before the first connection; honors --verbose.
+void relay_init(bool verbose)
 {
 	rtc::InitLogger(verbose ? rtc::LogLevel::Verbose : rtc::LogLevel::Info,
 			[](rtc::LogLevel level, std::string message) {
@@ -32,6 +33,11 @@ void relay_init_logging(bool verbose)
 						: CHIAKI_LOG_DEBUG;
 				chiaki_log(bridge_log(), l, "rtc: %s", message.c_str());
 			});
+	// What fills it is delay on a slow line. Half of it slows a fast line with
+	// 200 ms round trip down.
+	rtc::SctpSettings sctp;
+	sctp.sendBufferSize = 512 * 1024;
+	rtc::SetSctpSettings(sctp);
 }
 
 Relay::Relay(Callbacks cbs_, std::vector<IceServerEntry> ice_servers_)
@@ -194,8 +200,7 @@ void Relay::setup()
 			closed();
 	});
 
-	// --- Audio: RTP Opus track. The SSRC must be in the description so RTCP
-	// finds its way back to the NACK responder.
+	// --- Audio: RTP Opus track.
 	{
 		rtc::Description::Audio audio("audio", rtc::Description::Direction::SendOnly);
 		audio.addOpusCodec(111, "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1");
@@ -206,7 +211,6 @@ void Relay::setup()
 		audio_rtp_config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "chiaki-audio", 111,
 				rtc::OpusRtpPacketizer::DefaultClockRate);
 		auto packetizer = std::make_shared<rtc::OpusRtpPacketizer>(audio_rtp_config);
-		packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>(64));
 		audio_track->setMediaHandler(packetizer);
 	}
 
@@ -227,7 +231,11 @@ void Relay::setup()
 				kf.swap(pending_keyframe);
 			}
 			if(!kf.empty())
+			{
+				const bool skipped = idr_pending; // frames that came after it
 				send_video(kf.data(), kf.size(), true);
+				idr_pending = skipped;
+			}
 		});
 	}
 
@@ -390,12 +398,35 @@ void Relay::send_video(const uint8_t *data, size_t size, bool keyframe)
 	}
 	if(!dc || !dc->isOpen())
 	{
+		idr_pending = !keyframe;
 		if(keyframe)
 		{
 			// Hold the newest keyframe so the stream starts decodable the
 			// moment the channel opens.
 			std::lock_guard<std::mutex> lock(pending_mutex);
 			pending_keyframe.assign(data, data + size);
+		}
+		return;
+	}
+
+	// The library queues without end what the line does not carry, and the game
+	// falls behind by all of it. So frames are skipped, and after a skipped one
+	// nothing can be decoded before the next keyframe. No long wait before it is
+	// asked for: once the send buffer is empty too the library starts slowly
+	// again, and on a long line that ends in the next skip.
+	const size_t buffered = dc->bufferedAmount();
+	if(buffered > kMaxBuffered)
+		idr_pending = true;
+	else if(keyframe)
+		idr_pending = false;
+	if(idr_pending)
+	{
+		const uint32_t now = now_ms32();
+		if(buffered == 0 && now - last_idr_req_ms > 250 && cbs.need_idr)
+		{
+			last_idr_req_ms = now;
+			CHIAKI_LOGW(bridge_log(), "webbridge: skipped frames (the line is too slow, or was not open yet), requesting IDR");
+			cbs.need_idr();
 		}
 		return;
 	}

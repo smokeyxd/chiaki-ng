@@ -117,20 +117,20 @@ void WsTransport::send_video(const uint8_t *data, size_t size, bool keyframe)
 
 	const size_t buffered = cbs.buffered_amount ? cbs.buffered_amount() : 0;
 	if(buffered > (keyframe ? kHardDropThreshold : kDeltaDropThreshold))
-	{
 		idr_pending = true;
-		return;
-	}
+	else if(keyframe)
+		idr_pending = false;
 	// Once the backlog drained after drops, get a keyframe to resynchronize.
-	if(idr_pending.exchange(false) && !keyframe && cbs.need_idr)
+	if(idr_pending)
 	{
 		uint32_t now = now_ms32();
-		if(now - last_idr_req_ms > 1000)
+		if(buffered <= kDeltaDropThreshold && now - last_idr_req_ms > 1000 && cbs.need_idr)
 		{
 			last_idr_req_ms = now;
 			CHIAKI_LOGW(bridge_log(), "webbridge: ws transport dropped frames on backpressure, requesting IDR");
 			cbs.need_idr();
 		}
+		return;
 	}
 
 	// Single message per AU: [chan][17-byte fragment header][payload], header

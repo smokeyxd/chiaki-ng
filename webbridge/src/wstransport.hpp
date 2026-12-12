@@ -54,7 +54,7 @@ private:
 
 	std::atomic<bool> closed_{false};
 	std::atomic<uint32_t> next_frame_id{0};
-	std::atomic<bool> idr_pending{false}; // dropped deltas, IDR not yet requested
+	std::atomic<bool> idr_pending{false}; // dropped deltas: nothing goes out before a keyframe
 	uint32_t last_idr_req_ms = 0;
 
 	std::mutex send_mutex;

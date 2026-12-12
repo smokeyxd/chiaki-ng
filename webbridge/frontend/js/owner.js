@@ -103,7 +103,8 @@ function psCard() {
     setOn(toggle, state.ps);
     toggle.setAttribute('aria-disabled', String(state.session === null));
     help.hidden = state.ps;
-    help.textContent = "Off. Players can't leave the game. Turn it on only for a friend you trust."
+    help.textContent = "Off. Players can't leave a running game. With no game running they can open the console's settings and store, "
+      + 'so start the game before you open the site. Turn it on only for a friend you trust.'
       + (state.session === null ? ' You can turn it on while someone is playing.' : '');
     on.hidden = !state.ps;
   });

@@ -11,6 +11,8 @@ const canPlay = typeof VideoDecoder !== 'undefined' && typeof RTCPeerConnection 
 // The bridge page wrote these for a site without a line.
 SCREENS.loggedOut.meta = 'We use your Discord name, ID and role in our server to know who can play.';
 SCREENS.ready.body = 'One person plays at a time. When someone is waiting, a turn lasts {minutes} minutes.';
+SCREENS.closed.body = 'The owner has closed it, or the link to the console is away for a moment.';
+SCREENS.noRole.body += ' If you were in a moment ago, Discord may not be answering: press Check again.';
 Object.assign(SCREENS, {
   turnOf: { ...SCREENS.inUse, title: "It's {name}'s turn" },
   yourTurn: {

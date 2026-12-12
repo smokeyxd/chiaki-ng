@@ -115,9 +115,10 @@ const REASONS = {
     'ws transport disabled',
     'peer connection closed',
     'Remote has disconnected from Stream Connection',
+    'Remote has disconnected from Stream Connection the because Server shut down',
     'Unknown Error in Stream Connection',
   ],
-  ended: ['Stopped', 'stopped', 'Remote has disconnected from Stream Connection the because Server shut down'],
+  ended: ['Stopped', 'stopped'],
 };
 
 export function screenFor(reason, played) {

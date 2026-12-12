@@ -22,6 +22,7 @@ const BAR_MS = 2500;
 const POINTER_MS = 2000;
 const HINT_MS = 3000;
 const HINT_EVERY_MS = 10000;
+const SILENT_S = 15;
 
 export class Session {
   constructor(target, wsPort, onEnd) {
@@ -81,7 +82,7 @@ export class Session {
       },
     };
     this._stats = null;
-    this._rate = { bytes: 0, at: performance.now(), mbps: 0 };
+    this._rate = { bytes: 0, at: performance.now(), mbps: 0, silent: 0 };
   }
 
   async start() {
@@ -306,7 +307,10 @@ export class Session {
     const now = performance.now();
     // The count starts again at 0 when the WebSocket takes over.
     const mbps = (Math.max(0, bytes - this._rate.bytes) * 8) / (now - this._rate.at) / 1000;
-    this._rate = { bytes, at: now, mbps };
+    // A console that hangs says nothing, and the link to the bridge stays up. 0: this browser does not count them.
+    const silent = this.played && bytes && bytes === this._rate.bytes ? this._rate.silent + 1 : 0;
+    this._rate = { bytes, at: now, mbps, silent };
+    if (silent === SILENT_S) this.end('Connection to bridge lost');
   }
 
   _drawStats() {

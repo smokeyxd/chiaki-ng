@@ -4,7 +4,7 @@
 #include "log.hpp"
 #include "server.hpp"
 
-void relay_init_logging(bool verbose);
+void relay_init(bool verbose);
 
 #include <chiaki/common.h>
 
@@ -180,7 +180,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	relay_init_logging(verbose);
+	relay_init(verbose);
 
 	// directory containing the binary (for default frontend dir and .env)
 	std::string bin_dir;

@@ -44,6 +44,9 @@ private:
 	static constexpr size_t kFragHeaderSize = 17;
 	static constexpr size_t kMaxPayloadSize = 16000;
 	static constexpr size_t kMaxQueuedFrames = 60;
+	// shortcut: made for 10 Mbit/s, to be raised when a keyframe gets bigger
+	// than this and the library's send buffer together (768 KB).
+	static constexpr size_t kMaxBuffered = 256 * 1024;
 
 	struct Job
 	{
@@ -70,6 +73,8 @@ private:
 
 	std::atomic<bool> stopping{false};
 	std::atomic<uint32_t> next_frame_id{0};
+	std::atomic<bool> idr_pending{false}; // skipped a frame: nothing goes out before a keyframe
+	uint32_t last_idr_req_ms = 0;
 
 	// Offer delivery: hold the offer until ICE gathering completes (capped by
 	// a timer) so it carries all candidates — crucially the TURN relay

@@ -94,12 +94,33 @@ document.addEventListener('keydown', (e) => {
   user.firstChild.focus();
 });
 
+let lock = null;
+let asking = false; // one at a time: a second lock that nobody knows of would keep the screen on for good
+
+const waits = () => !session && !!(state?.place || state?.mine);
+
+/** A phone that goes dark drops out of the line. During a game the session keeps the screen on. */
+async function keepAwake() {
+  if (asking) return;
+  if (!waits()) {
+    lock?.release();
+    lock = null;
+  } else if ((!lock || lock.released) && document.visibilityState === 'visible') {
+    asking = true;
+    lock = await navigator.wakeLock?.request('screen').catch(() => null);
+    asking = false;
+    if (!waits()) keepAwake();
+  }
+}
+document.addEventListener('visibilitychange', keepAwake);
+
 function onState(next) {
   const { mine: had, place: waited } = state || {};
   const fresh = !state || view === 'offline';
   online();
   state = withTimes(next);
   setTurn(state);
+  keepAwake();
   if (waited && state.mine) {
     chime();
     if (view !== 'lobby') toast("It's your turn. Go to the lobby to play.");
@@ -139,6 +160,7 @@ async function start() {
   if (!me || !me.allowed) {
     online();
     state = null;
+    keepAwake();
     if (view !== 'own') home();
     return;
   }
@@ -217,8 +239,12 @@ function waitForPad() {
 }
 
 // What the bridge page says is about the bridge. The site and the home agent (it keeps the bridge's log) add their part.
-PRIVACY_NOTE.unshift('This site keeps a log of sign-ins, turns and refused requests for 30 days: the time, your Discord name and ID, '
-  + 'and your internet address in a scrambled form.');
+PRIVACY_NOTE.unshift(
+  'This site keeps a log of sign-ins, turns and refused requests for 30 days: the time, your Discord name and ID, '
+    + 'and your internet address in a scrambled form.',
+  'This site and the stream go through Cloudflare, which sees your internet address. '
+    + 'The picture, the sound and your button presses pass through it encrypted.',
+);
 PRIVACY_NOTE.splice(-1, 0, 'That log is deleted after 30 days too, the next time that computer hosts.');
 loadIcons().catch(() => {});
 for (const node of document.querySelectorAll('.brand-name')) node.textContent = BRAND_NAME;

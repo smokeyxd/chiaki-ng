@@ -59,7 +59,7 @@ export function startTurn(session, onIdle) {
     }
     if (!session.played) touchedAt = Date.now();
     const still = Date.now() - touchedAt;
-    const text = still > IDLE_NOTE_MS ? 'Still there? Press any button, or your turn ends in a minute.'
+    const text = still > IDLE_NOTE_MS ? 'Still there? Move a stick or press X, or your turn ends in a minute.'
       : endsAt && left <= 60 && left > 50 ? 'Your turn ends in 1 minute.' : '';
     if (note.hidden !== !text || note.textContent !== text) {
       note.hidden = !text;
