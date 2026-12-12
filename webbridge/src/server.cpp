@@ -768,6 +768,7 @@ void BridgeServer::on_ws_client(std::shared_ptr<rtc::WebSocket> ws)
 			if(stream && stream->ws == ws)
 			{
 				s = stream;
+				s->source->set_allowed_buttons(0); // the teardown takes a moment
 				stream.reset();
 			}
 		}
@@ -1052,15 +1053,12 @@ Transport::Callbacks BridgeServer::make_transport_callbacks(const std::shared_pt
 			// the (expensive to re-establish) console session. Runs detached:
 			// this is a libdatachannel callback thread.
 			std::thread([this, weak_ws, weak_stream]() {
-				std::shared_ptr<Transport> failed_transport;
-				if(auto s = weak_stream.lock())
-					failed_transport = s->get_transport();
-				else
-					return;
 				std::this_thread::sleep_for(std::chrono::seconds(8));
+				// The browser closes its pc as it switches, so this can have
+				// started after the swap: only what carries the stream now counts.
 				auto s = weak_stream.lock();
-				if(!s || s->get_transport() != failed_transport)
-					return; // transport was swapped: fallback succeeded
+				if(!s || std::dynamic_pointer_cast<WsTransport>(s->get_transport()))
+					return;
 				if(auto ws = weak_ws.lock())
 					stop_stream(ws, "peer connection closed", false, true);
 			}).detach();
@@ -1137,6 +1135,7 @@ void BridgeServer::stop_stream(const std::shared_ptr<rtc::WebSocket> &ws, const 
 		if(ws && stream->ws != ws)
 			return;
 		s = stream;
+		s->source->set_allowed_buttons(0); // the teardown takes a moment: nothing of the player's passes any more
 		stream.reset();
 	}
 	CHIAKI_LOGI(bridge_log(), "webbridge: stopping stream: %s", reason.c_str());
