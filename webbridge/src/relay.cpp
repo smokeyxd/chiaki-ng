@@ -18,6 +18,8 @@ static uint32_t now_ms32()
 	return (uint32_t)duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+static void discard(rtc::message_variant) {}
+
 // Route libdatachannel/libjuice logs (ICE candidate gathering, TURN
 // allocation, DTLS) into the bridge log. Call once; honors --verbose.
 void relay_init_logging(bool verbose)
@@ -154,6 +156,10 @@ void Relay::setup()
 	}
 	pc = std::make_shared<rtc::PeerConnection>(cfg);
 
+	// A channel that nobody reads takes 1024 messages and then blocks a
+	// libdatachannel thread for good, and with it every other connection. So
+	// the browser gets no channels of its own, and all of ours have a reader.
+	pc->onDataChannel([](std::shared_ptr<rtc::DataChannel> dc) { dc->close(); });
 	pc->onLocalDescription([this](rtc::Description desc) {
 		// Don't emit the offer here — wait for gathering (see send_offer_now).
 		(void)desc;
@@ -207,6 +213,7 @@ void Relay::setup()
 		init.negotiated = true;
 		init.id = 0;
 		video_dc = pc->createDataChannel("video", init);
+		video_dc->onMessage(discard);
 		video_dc->onOpen([this]() {
 			CHIAKI_LOGI(bridge_log(), "webbridge: video DC open");
 			std::vector<uint8_t> kf;
@@ -322,9 +329,9 @@ void Relay::close()
 	if(video_dc)
 		video_dc->onOpen(nullptr);
 	if(input_dc)
-		input_dc->onMessage(nullptr);
+		input_dc->onMessage(discard);
 	if(mic_dc)
-		mic_dc->onMessage(nullptr);
+		mic_dc->onMessage(discard);
 	if(pc)
 	{
 		pc->onStateChange(nullptr);

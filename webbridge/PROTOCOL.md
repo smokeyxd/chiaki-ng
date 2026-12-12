@@ -244,6 +244,8 @@ the contract as follows:
   client does (200 ms when idle).
 - No microphone: `micOn`/`micOff` and mic PCM (DC "mic", ws channel 0x03)
   are discarded.
+- No other DataChannels: the bridge closes any channel the browser opens,
+  and discards what it sends on "video".
 - No client login PIN: `pin` is discarded, and if the console asks for a
   login PIN the session ends with a `quit` instead of a `pinRequest`.
 - In DualSense mode (the default; `CHIAKI_REPORT_DS4=1` reports a
