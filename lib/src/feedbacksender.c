@@ -95,6 +95,12 @@ CHIAKI_EXPORT void chiaki_feedback_sender_fini(ChiakiFeedbackSender *feedback_se
 	chiaki_feedback_history_buffer_fini(&feedback_sender->history_buf);
 }
 
+static void feedback_sender_record_newest(ChiakiFeedbackSender *feedback_sender)
+{
+	feedback_sender_record_history(feedback_sender, &feedback_sender->controller_state_history_prev, &feedback_sender->controller_state);
+	feedback_sender->controller_state_history_prev = feedback_sender->controller_state;
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_feedback_sender_set_controller_state(ChiakiFeedbackSender *feedback_sender, ChiakiControllerState *state)
 {
 	ChiakiErrorCode err = chiaki_mutex_lock(&feedback_sender->state_mutex);
@@ -108,8 +114,10 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_feedback_sender_set_controller_state(Chiaki
 	}
 
 	feedback_sender->controller_state = *state;
-	feedback_sender_record_history(feedback_sender, &feedback_sender->controller_state_history_prev, &feedback_sender->controller_state);
-	feedback_sender->controller_state_history_prev = feedback_sender->controller_state;
+	// Too much queued already: the sender thread records the change to the newest state once the
+	// queue is empty, so a flood can't push a release out of it.
+	if(feedback_sender->history_packet_len <= CHIAKI_FEEDBACK_HISTORY_PACKET_QUEUE_SIZE / 2)
+		feedback_sender_record_newest(feedback_sender);
 	feedback_sender->controller_state_changed = true;
 
 	chiaki_mutex_unlock(&feedback_sender->state_mutex);
@@ -253,6 +261,8 @@ static void *feedback_sender_thread_func(void *user)
 	uint64_t last_feedback_state_ms = chiaki_time_now_monotonic_ms();
 	while(true)
 	{
+		if(feedback_sender->history_packet_len == 0)
+			feedback_sender_record_newest(feedback_sender);
 		if(feedback_sender->history_packet_len == 0)
 		{
 			uint64_t now_ms = chiaki_time_now_monotonic_ms();
