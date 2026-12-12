@@ -146,14 +146,19 @@ void Relay::setup()
 		cfg.bindAddress = ba;
 		CHIAKI_LOGI(bridge_log(), "webbridge: binding ICE to %s", ba);
 	}
-	// Diagnostics/last-resort: CHIAKI_FORCE_RELAY=1 makes the bridge use only
-	// TURN-relayed candidates (mirrors the browser's iceTransportPolicy:relay),
-	// which is the path that survives UDP-hostile networks on both ends.
-	if(env_flag_on("CHIAKI_FORCE_RELAY"))
+	// CHIAKI_FORCE_RELAY=1: only TURN-relayed candidates (mirrors the browser's
+	// iceTransportPolicy:relay), so the player never sees this machine's
+	// address; also the path that survives UDP-hostile networks on both ends.
+	// BridgeServer::start() has checked that the library keeps to it.
+	const bool relay_only = env_flag_on("CHIAKI_FORCE_RELAY");
+	if(relay_only)
 	{
 		cfg.iceTransportPolicy = rtc::TransportPolicy::Relay;
 		CHIAKI_LOGI(bridge_log(), "webbridge: forcing relay-only ICE transport");
 	}
+	// One offer per session. By itself the library would make another for every
+	// media line a player puts into an answer.
+	cfg.disableAutoNegotiation = true;
 	pc = std::make_shared<rtc::PeerConnection>(cfg);
 
 	// A channel that nobody reads takes 1024 messages and then blocks a
@@ -164,33 +169,33 @@ void Relay::setup()
 		// Don't emit the offer here — wait for gathering (see send_offer_now).
 		(void)desc;
 	});
-	pc->onLocalCandidate([this](rtc::Candidate cand) {
+	pc->onLocalCandidate([this, relay_only](rtc::Candidate cand) {
 		// Candidates found after the offer was sent trickle normally; those
 		// before are already embedded in the offer's SDP.
-		if(offer_sent.load() && cbs.signal_out)
-			cbs.signal_out(json{{"type", "candidate"}, {"candidate", std::string(cand)}, {"mid", cand.mid()}}.dump());
+		if(offer_sent.load())
+		{
+			if(cbs.signal_out)
+				cbs.signal_out(json{{"type", "candidate"}, {"candidate", std::string(cand)}, {"mid", cand.mid()}}.dump());
+		}
+		// The first relay is all this session needs. Waiting for the rest takes
+		// 2 s where a network adapter (a VPN) has no way to the relay.
+		else if(relay_only)
+			send_offer_now();
 	});
 	pc->onGatheringStateChange([this](rtc::PeerConnection::GatheringState state) {
 		if(state == rtc::PeerConnection::GatheringState::Complete)
 			send_offer_now();
 	});
-	pc->onStateChange([this](rtc::PeerConnection::State state) {
+	// No `this` in here: close() cannot wait for the call that says Closed
+	// (the library makes it without its lock), so the Relay may be gone by then.
+	pc->onStateChange([closed = cbs.closed](rtc::PeerConnection::State state) {
 		CHIAKI_LOGI(bridge_log(), "webbridge: pc state %d", (int)state);
-		if(state == rtc::PeerConnection::State::Connected)
-			connected_ = true;
-		else if(state == rtc::PeerConnection::State::Failed || state == rtc::PeerConnection::State::Closed
-				|| state == rtc::PeerConnection::State::Disconnected)
-		{
-			bool was = connected_.exchange(false);
-			(void)was;
-			if(state != rtc::PeerConnection::State::Disconnected && cbs.closed)
-				cbs.closed();
-		}
+		if((state == rtc::PeerConnection::State::Failed || state == rtc::PeerConnection::State::Closed) && closed)
+			closed();
 	});
 
-	// --- Audio: RTP Opus track. MUST precede createDataChannel (offer is
-	// published there), and the SSRC must be in the description so RTCP finds
-	// its way back to the NACK responder.
+	// --- Audio: RTP Opus track. The SSRC must be in the description so RTCP
+	// finds its way back to the NACK responder.
 	{
 		rtc::Description::Audio audio("audio", rtc::Description::Direction::SendOnly);
 		audio.addOpusCodec(111, "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1");
@@ -256,6 +261,7 @@ void Relay::setup()
 			}
 		});
 	}
+	pc->setLocalDescription();
 
 	// Safety net: if gathering stalls (e.g. a STUN/TURN server is slow or
 	// unreachable), don't hold the offer forever — send whatever we have and
@@ -324,20 +330,25 @@ void Relay::handle_signal(const json &msg)
 
 void Relay::close()
 {
-	std::lock_guard<std::mutex> lock(pc_mutex);
-	connected_ = false;
-	if(video_dc)
-		video_dc->onOpen(nullptr);
-	if(input_dc)
-		input_dc->onMessage(discard);
-	if(mic_dc)
-		mic_dc->onMessage(discard);
-	if(pc)
+	std::unique_lock<std::mutex> lock(pc_mutex);
+	const auto pc_local = pc;
+	const auto video = video_dc, input = input_dc, mic = mic_dc;
+	// Taking a callback away waits until it has returned, and some of them
+	// want this lock.
+	lock.unlock();
+	if(video)
+		video->onOpen(nullptr);
+	if(input)
+		input->onMessage(discard);
+	if(mic)
+		mic->onMessage(discard);
+	if(pc_local)
 	{
-		pc->onStateChange(nullptr);
-		pc->onLocalDescription(nullptr);
-		pc->onLocalCandidate(nullptr);
-		pc->close();
+		pc_local->onStateChange(nullptr);
+		pc_local->onLocalDescription(nullptr);
+		pc_local->onLocalCandidate(nullptr);
+		pc_local->onGatheringStateChange(nullptr);
+		pc_local->close();
 	}
 }
 

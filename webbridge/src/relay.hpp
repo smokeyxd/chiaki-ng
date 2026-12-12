@@ -31,13 +31,9 @@ public:
 	~Relay() override;
 
 	// Creates the PeerConnection; the SDP offer is emitted via signal_out.
-	// Track must be added before the first DataChannel (libdatachannel
-	// publishes the offer on createDataChannel).
 	void setup() override;
 	void handle_signal(const nlohmann::json &msg) override; // answer / candidate
 	void close() override;
-
-	bool connected() const { return connected_.load(); }
 
 	void set_audio_params(unsigned rate, unsigned channels, unsigned samples_per_frame) override;
 	void send_video(const uint8_t *data, size_t size, bool keyframe) override;
@@ -72,7 +68,6 @@ private:
 
 	std::mutex pc_mutex;
 
-	std::atomic<bool> connected_{false};
 	std::atomic<bool> stopping{false};
 	std::atomic<uint32_t> next_frame_id{0};
 
@@ -80,8 +75,8 @@ private:
 	// a timer) so it carries all candidates — crucially the TURN relay
 	// candidate, which takes a few seconds to allocate. Trickling it in late
 	// lets a restrictive-NAT browser exhaust its checklist and give up before
-	// the relay pair can form. After the offer is sent, later candidates (if
-	// any) trickle normally.
+	// the relay pair can form. Relay-only, the first relay candidate is enough.
+	// After the offer is sent, later candidates (if any) trickle normally.
 	void send_offer_now();
 	std::mutex offer_mutex;
 	std::atomic<bool> offer_sent{false};

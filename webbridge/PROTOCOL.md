@@ -38,10 +38,13 @@ Client connects, then:
    `{ "type": "start", "demo": true }`, optional fields:
    `"resolution": "360p"|"540p"|"720p"|"1080p"`, `"fps": 30|60`,
    `"codec": "h264"|"hevc"`, `"bitrate": number (kbps, 0 = preset)`,
-   `"transport": "webrtc"|"ws"` (default webrtc)
+   `"transport": "webrtc"|"ws"` (default webrtc),
+   `"iceServers": [RTCIceServer...]` (from a gateway that holds the TURN key:
+   credentials made for this session, used instead of the bridge's own)
 2. bridge → `{ "type": "iceServers", "iceServers": [RTCIceServer...] }`
-   (webrtc only, only when TURN is configured — short-lived credentials
-   minted from Cloudflare TURN via CHIAKI_TURN_KEY_ID/CHIAKI_TURN_API_TOKEN;
+   (webrtc only, only when there are any: those from `start`, else short-lived
+   credentials minted from Cloudflare TURN via
+   CHIAKI_TURN_KEY_ID/CHIAKI_TURN_API_TOKEN;
    sent before the offer so the browser can construct its pc with them)
 3. bridge → `{ "type": "streamInfo", "codec": "h264"|"hevc",
    "width", "height", "fps" }`
@@ -66,8 +69,8 @@ Only one streaming client at a time; a second `start` gets
 
 ## PeerConnection layout
 
-Order in SDP (bridge side): audio track added BEFORE DataChannels are created
-(libdatachannel publishes the offer on the first `createDataChannel`).
+Order in SDP (bridge side): audio track, then the DataChannels. There is one
+offer per session: a media line added in the answer does not lead to another.
 
 - **Audio**: RTP Opus track, sendonly, payload type 111,
   `minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1`, SSRC declared in the

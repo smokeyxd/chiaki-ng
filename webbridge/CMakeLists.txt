@@ -81,7 +81,8 @@ target_link_libraries(chiaki-webbridge
 	nlohmann_json::nlohmann_json
 	httplib::httplib
 	OpenSSL::Crypto
-	Threads::Threads)
+	Threads::Threads
+	${CMAKE_DL_LIBS})
 
 # Default frontend location next to the binary for `ninja && run` workflows.
 if(WIN32)

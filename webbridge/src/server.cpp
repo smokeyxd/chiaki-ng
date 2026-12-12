@@ -30,6 +30,10 @@
 #include <cstring>
 #include <ctime>
 
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
 using nlohmann::json;
 
 static const char *BRIDGE_VERSION = "0.1.0";
@@ -260,6 +264,19 @@ bool BridgeServer::reject_by_gate(const httplib::Request &req, httplib::Response
 	return true;
 }
 
+// libdatachannel's own relay-only keeps quiet about this machine's address, but still sends packets from it.
+// Only one built with libdatachannel-libnice.patch has this name in it.
+static bool relay_only_is_strict()
+{
+	const char *name = "rtcStrictRelayPolicy";
+#ifdef _WIN32
+	const HMODULE lib = GetModuleHandleA("libdatachannel.dll");
+	return lib && GetProcAddress(lib, name);
+#else
+	return dlsym(RTLD_DEFAULT, name) != nullptr;
+#endif
+}
+
 bool BridgeServer::start()
 {
 	{
@@ -284,6 +301,12 @@ bool BridgeServer::start()
 			CHIAKI_LOGE(bridge_log(), "webbridge: %s must be one of 1/true/yes/on or 0/false/no/off", name);
 			return false;
 		}
+	}
+	if(env_flag_on("CHIAKI_FORCE_RELAY") && !relay_only_is_strict())
+	{
+		CHIAKI_LOGE(bridge_log(), "webbridge: CHIAKI_FORCE_RELAY needs a libdatachannel built with "
+				"libdatachannel-libnice.patch: this one would still show the player this machine's address");
+		return false;
 	}
 	// Only the word "none" allows everything: an empty or mistyped list must
 	// not open a button by accident.
@@ -925,7 +948,7 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 	{
 		// TURN relay (if configured) as the middle fallback tier: browsers
 		// get the full server list; the Relay filters what libjuice can use.
-		json ice_servers = fetch_turn_ice_servers();
+		json ice_servers = msg.contains("iceServers") ? msg["iceServers"] : fetch_turn_ice_servers();
 		if(!ice_servers.empty())
 			ws_send_json(ws, {{"type", "iceServers"}, {"iceServers", ice_servers}});
 		s->transport = std::make_shared<Relay>(make_transport_callbacks(ws, weak_stream, true),

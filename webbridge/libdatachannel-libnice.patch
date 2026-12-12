@@ -1,0 +1,153 @@
+diff --git a/src/impl/icetransport.cpp b/src/impl/icetransport.cpp
+index 57bc3e4..4f41d6c 100644
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -393,6 +393,9 @@ void IceTransport::LogCallback(juice_log_level_t level, const char *message) {
+ 
+ #else // USE_NICE == 1
+ 
++// Looked up by name at run time: only a library in which TransportPolicy::Relay is strict has it
++extern "C" RTC_CPP_EXPORT int rtcStrictRelayPolicy() { return 1; }
++
+ IceTransport::MainLoopWrapper *IceTransport::MainLoop = nullptr;
+ 
+ IceTransport::MainLoopWrapper::MainLoopWrapper()
+@@ -472,6 +475,9 @@ IceTransport::IceTransport(const Configuration &config, candidate_callback candi
+ 
+ 	g_object_set(G_OBJECT(mNiceAgent.get()), "controlling-mode", TRUE, nullptr); // decided later
+ 	g_object_set(G_OBJECT(mNiceAgent.get()), "ice-udp", TRUE, nullptr);
++	// Keeping quiet about the other addresses is not enough: packets would still leave from them
++	g_object_set(G_OBJECT(mNiceAgent.get()), "force-relay",
++	             config.iceTransportPolicy == TransportPolicy::Relay ? TRUE : FALSE, nullptr);
+ 	g_object_set(G_OBJECT(mNiceAgent.get()), "ice-tcp", config.enableIceTcp ? TRUE : FALSE,
+ 	             nullptr);
+ 
+@@ -588,8 +594,10 @@ IceTransport::IceTransport(const Configuration &config, candidate_callback candi
+ 	nice_agent_set_port_range(mNiceAgent.get(), mStreamId, 1, config.portRangeBegin,
+ 	                          config.portRangeEnd);
+ 
+-	nice_agent_attach_recv(mNiceAgent.get(), mStreamId, 1, g_main_loop_get_context(MainLoop->get()),
+-	                       RecvCallback, this);
++	// Not nice_agent_attach_recv(): since libnice 0.1.24 detaching with it leaves a wrapper that
++	// calls address 0 on the next packet, and frees what a running callback still uses.
++	nice_agent_attach_recv_ex(mNiceAgent.get(), mStreamId, 1,
++	                          g_main_loop_get_context(MainLoop->get()), RecvCallback, this, NULL);
+ }
+ 
+ void IceTransport::setIceAttributes([[maybe_unused]] string uFrag, [[maybe_unused]] string pwd) {
+@@ -664,8 +672,8 @@ IceTransport::~IceTransport() {
+ 	g_signal_handlers_disconnect_by_func(G_OBJECT(mNiceAgent.get()),
+ 	                 (gpointer)GatheringDoneCallback, this);
+ 
+-	nice_agent_attach_recv(mNiceAgent.get(), mStreamId, 1, g_main_loop_get_context(MainLoop->get()),
+-	                       NULL, NULL);
++	nice_agent_attach_recv_ex(mNiceAgent.get(), mStreamId, 1,
++	                          g_main_loop_get_context(MainLoop->get()), NULL, NULL, NULL);
+ 
+ 	// Remove the stream on the main loop thread. The attach_recv above only
+ 	// clears the io callback: the socket sources stay attached, and libnice's
+@@ -678,14 +686,17 @@ IceTransport::~IceTransport() {
+ 		struct RemoveStreamData {
+ 			NiceAgent *agent;
+ 			guint streamId;
++			guint &timeoutId;
+ 			std::promise<void> done;
+-		} data{mNiceAgent.get(), mStreamId, {}};
++		} data{mNiceAgent.get(), mStreamId, mTimeoutId, {}};
+ 		auto future = data.done.get_future();
+ 		g_main_context_invoke_full(
+ 		    g_main_loop_get_context(MainLoop->get()), G_PRIORITY_HIGH,
+ 		    [](gpointer ptr) -> gboolean {
+ 			    auto *data = static_cast<RemoveStreamData *>(ptr);
+ 			    nice_agent_remove_stream(data->agent, data->streamId);
++			    if (data->timeoutId)
++				    g_source_remove(data->timeoutId);
+ 			    data->done.set_value();
+ 			    return G_SOURCE_REMOVE;
+ 		    },
+@@ -694,9 +705,6 @@ IceTransport::~IceTransport() {
+ 	}
+ 
+ 	mNiceAgent.reset();
+-
+-	if (mTimeoutId)
+-		g_source_remove(mTimeoutId);
+ }
+ 
+ Description::Role IceTransport::role() const { return mRole; }
+@@ -758,7 +766,7 @@ bool IceTransport::addRemoteCandidate(const Candidate &candidate) {
+ 	NiceCandidate *cand =
+ 	    nice_agent_parse_remote_candidate_sdp(mNiceAgent.get(), mStreamId, sdp.c_str());
+ 	if (!cand) {
+-		PLOG_WARNING << "Rejected ICE candidate: " << sdp;
++		PLOG_WARNING << "Rejected ICE candidate";
+ 		return false;
+ 	}
+ 
+@@ -915,7 +923,8 @@ void IceTransport::StateChangeCallback(NiceAgent * /*agent*/, guint /*streamId*/
+ }
+ 
+ void IceTransport::RecvCallback(NiceAgent * /*agent*/, guint /*streamId*/, guint /*componentId*/,
+-                                guint len, gchar *buf, gpointer userData) {
++                                guint len, gchar *buf, NiceMessageExtraData * /*exdata*/,
++                                gpointer userData) {
+ 	auto iceTransport = static_cast<rtc::impl::IceTransport *>(userData);
+ 	try {
+ 		PLOG_VERBOSE << "Incoming size=" << len;
+diff --git a/src/impl/icetransport.hpp b/src/impl/icetransport.hpp
+index 4baa4a8..602f211 100644
+--- a/src/impl/icetransport.hpp
++++ b/src/impl/icetransport.hpp
+@@ -114,7 +114,7 @@ private:
+ 	static void StateChangeCallback(NiceAgent *agent, guint streamId, guint componentId,
+ 	                                guint state, gpointer userData);
+ 	static void RecvCallback(NiceAgent *agent, guint stream_id, guint component_id, guint len,
+-	                         gchar *buf, gpointer userData);
++	                         gchar *buf, NiceMessageExtraData *exdata, gpointer userData);
+ 	static gboolean TimeoutCallback(gpointer userData);
+ 	static void LogCallback(const gchar *log_domain, GLogLevelFlags log_level, const gchar *message,
+ 	                        gpointer user_data);
+diff --git a/src/impl/peerconnection.cpp b/src/impl/peerconnection.cpp
+index 930f10e..46e01d9 100644
+--- a/src/impl/peerconnection.cpp
++++ b/src/impl/peerconnection.cpp
+@@ -982,6 +982,10 @@ void PeerConnection::populateLocalDescription(Description &description) const {
+ 	// Clean up the application entry the ICE transport might have added already (libnice)
+ 	description.clearMedia();
+ 
++	// The ICE transport's own candidates still name this machine (see processLocalCandidate)
++	if (config.iceTransportPolicy == TransportPolicy::Relay)
++		description.extractCandidates();
++
+ 	if (auto remote = remoteDescription()) {
+ 		// Reciprocate remote description
+ 		for (int i = 0; i < remote->mediaCount(); ++i) {
+@@ -1116,10 +1120,15 @@ void PeerConnection::processLocalCandidate(Candidate candidate) {
+ 	if (!mLocalDescription)
+ 		throw std::logic_error("Got a local candidate without local description");
+ 
+-	if (config.iceTransportPolicy == TransportPolicy::Relay &&
+-	    candidate.type() != Candidate::Type::Relayed) {
+-		PLOG_VERBOSE << "Not issuing local candidate because of transport policy: " << candidate;
+-		return;
++	if (config.iceTransportPolicy == TransportPolicy::Relay) {
++		if (candidate.type() != Candidate::Type::Relayed) {
++			PLOG_VERBOSE << "Not issuing local candidate because of transport policy: " << candidate;
++			return;
++		}
++		// The related address is the one this machine talks to the relay from
++		string sdp = candidate.candidate();
++		if (auto pos = sdp.find(" raddr "); pos != string::npos)
++			candidate = Candidate(sdp.substr(0, pos) + " raddr 0.0.0.0 rport 0", candidate.mid());
+ 	}
+ 
+ 	PLOG_VERBOSE << "Issuing local candidate: " << candidate;
+@@ -1240,7 +1249,7 @@ void PeerConnection::processRemoteCandidate(Candidate candidate) {
+ 
+ 	if (candidate.isResolved()) {
+ 		iceTransport->addRemoteCandidate(std::move(candidate));
+-	} else {
++	} else if (config.iceTransportPolicy != TransportPolicy::Relay) { // a lookup is traffic too
+ 		// We might need a lookup, do it asynchronously
+ 		// We don't use the thread pool because we have no control on the timeout
+ 		if ((iceTransport = std::atomic_load(&mIceTransport))) {

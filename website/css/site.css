@@ -1,0 +1,111 @@
+/* The website's own parts. Colours, sizes and shared components are the bridge page's (app.css). */
+
+.topbar nav { display: flex; flex: 1; }
+.topbar nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--target-min);
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-1);
+  color: var(--text-2);
+  font-weight: var(--fw-medium);
+  text-decoration: none;
+}
+.topbar nav a[aria-current="page"] { color: var(--text); text-decoration: underline 2px var(--accent); text-underline-offset: 8px; }
+@media (hover: hover) { .topbar nav a:hover { color: var(--text); } }
+.topbar nav a:active { color: var(--text-3); }
+
+.user { position: relative; }
+.user summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--target-min);
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-1);
+  font-weight: var(--fw-medium);
+  list-style: none;
+  cursor: pointer;
+}
+.user summary::-webkit-details-marker { display: none; }
+@media (hover: hover) { .user summary:hover { background: var(--surface-2); } }
+.avatar {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--accent-tint);
+  font-size: var(--fs-13);
+}
+.user .name { max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user .pop {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  padding: var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  background: var(--surface-3);
+  box-shadow: var(--shadow-float);
+}
+.user .pop .btn { white-space: nowrap; }
+
+@media (max-width: 560px), (max-height: 500px) {
+  .topbar { gap: var(--sp-2); }
+  .user .name, .user summary .icon { display: none; }
+}
+@media (max-width: 560px) {
+  .topbar { gap: var(--sp-1); }
+  .topbar .brand-name { display: none; }
+  .topbar nav a { padding: 0 var(--sp-2); }
+  .topbar .ps-chip { padding: 0 var(--sp-2); font-size: var(--fs-14); white-space: nowrap; }
+}
+
+.state h1, .who { overflow-wrap: anywhere; }
+.state > .banner { width: min(420px, 100%); text-align: left; }
+.queue { display: grid; justify-items: center; gap: var(--sp-3); }
+@media (max-height: 500px) { .queue { grid-auto-flow: column; align-items: center; } }
+.hosts { display: grid; gap: var(--sp-1); }
+
+.timer { font: var(--fw-medium) var(--fs-14)/1 var(--font-mono); }
+.timer.soon { color: var(--warn); }
+.timer.last { color: var(--bad); }
+.timer:not(.soon) .icon { display: none; }
+#turn {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  z-index: var(--z-hud);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-width: 120px;
+  height: 44px;
+  transform: translateX(-50%);
+  border-radius: 0 0 var(--r-1) var(--r-1);
+  background: var(--over-video);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--t-fade) var(--ease-out);
+}
+.play-bar.on ~ #turn, #turn.soon { opacity: 1; }
+@media (pointer: fine) { .play-bar.on ~ #turn { background: none; } }
+@media (pointer: coarse) {
+  #turn {
+    top: calc(10px + env(safe-area-inset-top));
+    right: calc(50% + var(--u) / 2 + 8px);
+    left: auto;
+    width: calc(1.6 * var(--u));
+    min-width: 0;
+    height: var(--u);
+    transform: none;
+    border-radius: var(--r-1);
+    opacity: 1;
+    text-align: center;
+  }
+  #turn .icon { display: none; }
+}
+
+@media (forced-colors: active) { #turn, .user .pop, .avatar { border: 1px solid CanvasText; } }

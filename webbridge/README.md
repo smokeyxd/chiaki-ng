@@ -98,7 +98,8 @@ touches the console
 it once and stores it in localStorage. This is defense in depth — put a real
 auth gate (e.g. Cloudflare Access) in front for production use. Note that
 WebRTC media does not traverse the tunnel: the browser connects to the
-bridge host directly (LAN or STUN-friendly NAT; no TURN yet).
+bridge host directly (LAN or STUN-friendly NAT), or through a TURN relay when
+one is configured.
 
 ## ICE backend (advanced: TURN-relayed remote clients)
 
@@ -117,11 +118,28 @@ wrapper script required:
 LD_LIBRARY_PATH=/path/to/libnice-datachannel/lib ./chiaki-webbridge
 ```
 
+The libnice build needs `libdatachannel-libnice.patch` (made for libdatachannel
+v0.25.0 with libnice 0.1.24):
+
+```
+git -C libdatachannel apply /path/to/webbridge/libdatachannel-libnice.patch
+cmake -S libdatachannel -B build -DUSE_NICE=ON
+```
+
+It fixes two things:
+
+- `CHIAKI_FORCE_RELAY=1` also hides this machine's address from the player.
+  Without the patch the library leaves the address out of its messages but still
+  sends packets from it, to any address the player names. The bridge does not
+  start with the switch on and a library without the patch.
+- With libnice 0.1.24, a packet that arrives while a session ends crashes the
+  bridge.
+
 ## Status / limitations
 
-- LAN-focused: ICE uses host candidates + public STUN. No TURN, no built-in
-  remote access — front it with your own reverse proxy/VPN for now (the
-  signaling and media are standard WebRTC, so a TURN server drops in).
+- LAN-focused: ICE uses host candidates + public STUN, and a TURN relay when one
+  is configured. No built-in remote access — front it with your own reverse
+  proxy/VPN for now.
 - PSN remote connection (holepunch) path not wired up yet.
 - One streaming client at a time.
 - Motion is not passed to the browser. Adaptive trigger effects reach a

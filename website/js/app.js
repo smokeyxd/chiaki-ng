@@ -1,0 +1,257 @@
+/**
+ * app.js — the website's start: who is signed in, which page is on screen, and the way into a session and back.
+ * In place of the bridge page's own; the state pages, the parts and the session itself are the bridge page's.
+ */
+
+import { api, listen, loadMe, me, REFUSED } from './signaling.js';
+import { findPad, padName } from './input.js';
+import { isTouchDevice } from './virtual-gamepad.js';
+import { dualsense } from './vibration.js';
+import { enterFullscreen } from './menu.js';
+import { startOwner } from './owner.js';
+import { screenFor, showScreen } from './screens.js';
+import { Session } from './session.js';
+import { chime, drawLobby, offerClock, setLine, withTimes } from './lobby.js';
+import { drawSite } from './site.js';
+import { endTurn, setTurn, startTurn } from './turn.js';
+import { $, BRAND_NAME, SOURCE_URL, PRIVACY_NOTE, button, h, icon, loadIcons, toast } from './ui.js';
+
+const NO_PAD_MS = 12_000;
+const OFFLINE_MS = 5000;
+
+let state = null;
+let view = '';
+let session = null;
+let cancelPad = null;
+let offline = 0;
+let cutOff = false;
+
+const on = {
+  signIn: () => location.assign('auth/login'),
+  signOut,
+  again: async () => {
+    const { allowed } = await api('api/recheck', {}).catch((e) => toast(e.message, 'error') || {});
+    if (allowed) await start();
+    else if (allowed === false) toast("You're still not on the list.");
+  },
+  play,
+  leave: () => setLine(false),
+};
+
+function draw(fresh = false) {
+  if (view === 'own') return;
+  for (const link of document.querySelectorAll('.topbar nav a')) {
+    if (link.hash === '#' + view) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  if (!me) fresh && showScreen('loggedOut', { on });
+  else if (!me.allowed) fresh && showScreen('noRole', { values: { name: me.name }, on });
+  else if (!state) return;
+  else if (view === 'owner') drawSite(state, fresh);
+  else drawLobby(state, on, fresh);
+}
+
+function home() {
+  if (session) return;
+  if (cancelPad) cancelPad();
+  if (cutOff) {
+    view = 'offline';
+    showScreen('offline');
+    return;
+  }
+  view = me && me.owner && location.hash === '#owner' ? 'owner' : 'lobby';
+  draw(true);
+}
+
+async function signOut() {
+  await api('api/logout', {}).catch(() => {});
+  location.replace('/');
+}
+
+function header() {
+  for (const old of document.querySelectorAll('.topbar nav, .topbar .user')) old.remove();
+  if (!me) return;
+  // A message page has the address of the page it came from, so going back there changes no address.
+  const nav = h('nav', { 'aria-label': 'Pages', onclick: (e) => e.target.hash === location.hash && home() },
+    h('a', { href: '#lobby' }, 'Lobby'),
+    me.owner && h('a', { href: '#owner' }, 'Owner'));
+  const user = h('details', { class: 'user' },
+    h('summary', { 'aria-label': 'Account: ' + me.name },
+      h('span', { class: 'avatar', 'aria-hidden': 'true' }, [...me.name][0].toUpperCase()),
+      h('span', { class: 'name' }, me.name), icon('chevron-down', 16)),
+    h('div', { class: 'pop' }, button('Sign out', 'ghost', signOut, 'log-out')));
+  document.querySelector('.topbar .brand').after(nav);
+  document.querySelector('.topbar').append(user);
+}
+document.addEventListener('pointerdown', (e) => {
+  const user = document.querySelector('.user[open]');
+  if (user && !user.contains(e.target)) user.open = false;
+});
+document.addEventListener('keydown', (e) => {
+  const user = document.querySelector('.user[open]');
+  if (!user || e.key !== 'Escape') return;
+  user.open = false;
+  user.firstChild.focus();
+});
+
+function onState(next) {
+  const { mine: had, place: waited } = state || {};
+  const fresh = !state || view === 'offline';
+  online();
+  state = withTimes(next);
+  setTurn(state);
+  if (waited && state.mine) {
+    chime();
+    if (view !== 'lobby') toast("It's your turn. Go to the lobby to play.");
+  }
+  if (cancelPad && had && !state.mine && state.playing) { // with nobody next, the console is still free to take
+    home();
+    toast('Your turn went to the next person.');
+  }
+  if (fresh) home();
+  else draw();
+}
+
+function online() {
+  clearTimeout(offline);
+  offline = 0;
+  cutOff = false;
+}
+
+function onTrouble(refused) {
+  offline ||= setTimeout(() => {
+    cutOff = true;
+    if (view !== 'own') home();
+  }, OFFLINE_MS);
+  if (refused) setTimeout(start, 2000);
+}
+
+let ownerOn = false;
+
+async function start() {
+  try {
+    await loadMe();
+  } catch {
+    onTrouble(true);
+    return;
+  }
+  header();
+  if (!me || !me.allowed) {
+    online();
+    state = null;
+    if (view !== 'own') home();
+    return;
+  }
+  if (me.owner && !ownerOn) startOwner();
+  ownerOn = me.owner;
+  listen(onState, onTrouble);
+  if (!view) home();
+}
+
+async function play() {
+  if (session || cancelPad) return;
+  enterFullscreen().catch(() => {}); // first, while this still is a click; not waited for, it may never be answered
+  view = 'own';
+  if (!await waitForPad()) {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    if (view === 'own') home();
+    return;
+  }
+  let idle = false;
+  session = new Session({ host: '', name: 'Console' }, 0, ({ reason, played, kind }) => {
+    session = null;
+    endTurn();
+    if (reason.startsWith(REFUSED)) {
+      home();
+      toast(reason.slice(REFUSED.length), 'error');
+    } else if (kind === 'left') {
+      // Cancelled before the picture, with somebody waiting: the turn stays for a minute.
+      if (played || !state?.waiting) setLine(false);
+      if (idle) showScreen('idle', { on: { lobby: home } });
+      else home();
+      if (played && !idle) toast('You left the session.');
+    } else {
+      const name = kind || screenFor(reason, played);
+      showScreen(name, { raw: ['ended', 'stopped'].includes(name) ? undefined : reason, on: { retry: play, lobby: home } });
+    }
+  });
+  startTurn(session, () => {
+    idle = true;
+    session.leave();
+  });
+  session.start();
+}
+
+/** Browsers show a controller only after a press on it, so ask for one. @returns {Promise<boolean>} false: cancelled */
+function waitForPad() {
+  if (findPad()) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const end = (go) => {
+      clearInterval(poll);
+      clearTimeout(slow);
+      document.removeEventListener('keydown', onKey);
+      cancelPad = null;
+      resolve(go);
+    };
+    const onKey = (e) => e.key === 'Escape' && end(false);
+    const show = (name) => {
+      showScreen(name, {
+        values: { other: isTouchDevice() ? 'touch controls' : 'keyboard' },
+        on: { other: () => end(true), cancel: () => end(false) },
+      });
+      offerClock(state);
+    };
+    const poll = setInterval(() => {
+      const pad = findPad();
+      if (!pad) return;
+      clearInterval(poll);
+      clearTimeout(slow);
+      showScreen('found', { values: { controller: padName(pad) } });
+      setTimeout(() => end(true), 600);
+    }, 50);
+    const slow = setTimeout(() => show('noController'), NO_PAD_MS);
+    document.addEventListener('keydown', onKey);
+    cancelPad = () => end(false);
+    show('waiting');
+  });
+}
+
+// What the bridge page says is about the bridge. The site and the home agent (it keeps the bridge's log) add their part.
+PRIVACY_NOTE.unshift('This site keeps a log of sign-ins, turns and refused requests for 30 days: the time, your Discord name and ID, '
+  + 'and your internet address in a scrambled form.');
+PRIVACY_NOTE.splice(-1, 0, 'That log is deleted after 30 days too, the next time that computer hosts.');
+loadIcons().catch(() => {});
+for (const node of document.querySelectorAll('.brand-name')) node.textContent = BRAND_NAME;
+$('link-source').href = SOURCE_URL;
+$('privacy-note').append(...PRIVACY_NOTE.map((text) => h('p', {}, text)));
+$('btn-privacy').addEventListener('click', (e) => {
+  const note = $('privacy-note');
+  note.hidden = !note.hidden;
+  e.currentTarget.setAttribute('aria-expanded', String(!note.hidden));
+  e.currentTarget.scrollIntoView({ block: 'nearest' });
+});
+
+// Reopen a DualSense this site may already use for vibration (no prompt), and leave nothing on when the page goes
+// away mid-game: no motors, no trigger effects, no session.
+dualsense.reconnect().catch(() => {});
+window.addEventListener('pagehide', () => {
+  dualsense.set(0, 0);
+  dualsense.clearTriggers();
+  if (session) session.signaling.stop();
+});
+window.addEventListener('hashchange', home);
+
+const SIGN_IN = {
+  failed: "That didn't work. Try to sign in again.",
+  cancelled: 'You stopped the sign-in at Discord.',
+  unavailable: "Discord doesn't answer right now. Try again in a minute.",
+  blocked: 'Too many tries. Wait half an hour, then try again.',
+};
+const problem = new URLSearchParams(location.search).get('signin');
+if (problem) history.replaceState(null, '', '/');
+
+start().then(() => {
+  if (me || !Object.hasOwn(SIGN_IN, problem)) return;
+  $('page-state').querySelector('[role="status"]')?.after(
+    h('div', { class: 'banner warn', role: 'alert' }, icon('warning'), h('span', { class: 'text' }, SIGN_IN[problem])));
+});
