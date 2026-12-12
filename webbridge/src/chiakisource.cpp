@@ -543,7 +543,6 @@ void ChiakiSource::handle_controller_state(const json &j)
 		if(!started)
 			return;
 		ChiakiControllerState &s = controller_state;
-		const uint32_t buttons_before = s.buttons;
 		s.buttons = requested & ~kTriggers; // L2/R2 only count through their analog fields
 		s.l2_state = (uint8_t)clampd(l2, 0, 255);
 		s.r2_state = (uint8_t)clampd(r2, 0, 255);
@@ -556,8 +555,6 @@ void ChiakiSource::handle_controller_state(const json &j)
 		const uint32_t blocked = ((requested & ~kTriggers) | (s.l2_state ? CHIAKI_CONTROLLER_ANALOG_BUTTON_L2 : 0)
 				| (s.r2_state ? CHIAKI_CONTROLLER_ANALOG_BUTTON_R2 : 0)) & ~allowed_buttons;
 		drop_blocked();
-		if(s.buttons != buttons_before)
-			CHIAKI_LOGD(bridge_log(), "webbridge: buttons 0x%08x -> 0x%08x", buttons_before, s.buttons);
 		chiaki_session_set_controller_state(&session, &s);
 		const auto now = Clock::now();
 		last_controller_input = now;

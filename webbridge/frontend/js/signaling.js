@@ -47,8 +47,6 @@ export function apiUrl(path) {
   return apiBase() + path;
 }
 
-/* ── optional shared-secret gate (CHIAKI_WEB_TOKEN on the bridge) ────────── */
-
 const TOKEN_KEY = 'cw-token';
 
 export function getToken() {
@@ -66,24 +64,20 @@ export function setToken(t) {
 }
 
 /**
- * fetch() wrapper that sends the access token and, on 401, prompts for one
- * once and retries.
- * @param {string} path @param {RequestInit} [opts]
+ * A REST call, JSON both ways, with the owner's token. Throws with the bridge's own words; `status` is
+ * missing on the error when no answer came, which does not say whether the call went through.
+ * @param {string} path @param {object} [body] makes it a POST
  */
-export async function api(path, opts = {}) {
-  const headers = { ...(opts.headers || {}) };
-  const tok = getToken();
-  if (tok) headers['X-Auth-Token'] = tok;
-  let res = await fetch(apiUrl(path), { ...opts, headers });
-  if (res.status === 401) {
-    const entered = window.prompt('This bridge requires an access token:');
-    if (entered && entered.trim()) {
-      setToken(entered.trim());
-      headers['X-Auth-Token'] = entered.trim();
-      res = await fetch(apiUrl(path), { ...opts, headers });
-    }
-  }
-  return res;
+export async function api(path, body) {
+  const token = getToken();
+  const res = await fetch(apiUrl(path), {
+    method: body ? 'POST' : 'GET',
+    headers: { ...(token && { 'X-Auth-Token': token }), ...(body && { 'Content-Type': 'application/json' }) },
+    body: body && JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || 'HTTP ' + res.status), { status: res.status });
+  return data;
 }
 
 export class Signaling {
@@ -151,17 +145,6 @@ export class Signaling {
     }
   }
 
-  /** ws-transport upstream media (channel-prefixed). @param {ArrayBuffer|Uint8Array} buf */
-  sendBinary(buf) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      try {
-        this.ws.send(buf);
-        return true;
-      } catch { /* closing */ }
-    }
-    return false;
-  }
-
   /** Ask the bridge to swap the media path mid-session. @param {'ws'} transport */
   switchTransport(transport) {
     this.send({ type: 'switchTransport', transport });
@@ -169,7 +152,7 @@ export class Signaling {
 
   /**
    * Ask the bridge to start a session.
-   * @param {{host?: string, demo?: boolean, resolution?: string,
+   * @param {{host: string, resolution?: string,
    *          fps?: number, codec?: string, bitrate?: number}} opts
    */
   start(opts) {

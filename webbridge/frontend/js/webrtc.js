@@ -70,16 +70,6 @@ export class RtcSession {
     };
     this.inputDC.onopen = () => this._maybeReady();
 
-    // Microphone PCM (browser -> bridge): unordered + lossy, mirrors the
-    // bridge's negotiated channel id 4. 48 kHz mono s16le chunks.
-    this.micDC = this.pc.createDataChannel('mic', {
-      negotiated: true,
-      id: 4,
-      ordered: false,
-      maxRetransmits: 0,
-    });
-    this.micDC.binaryType = 'arraybuffer';
-
     // Remote audio: hand the track to a hidden <audio> element and let the
     // browser's jitter buffer / FEC / PLC do the work.
     this.audioEl = document.createElement('audio');
@@ -203,7 +193,7 @@ export class RtcSession {
 
   /**
    * Send a JSON message on the input DC.
-   * @param {object} msg — e.g. {t:'cs',...} / {t:'idr'} / {t:'pin',...}
+   * @param {object} msg — e.g. {t:'cs',...} / {t:'idr'}
    * @returns {boolean} true if the channel accepted it
    */
   sendInput(msg) {
@@ -216,22 +206,7 @@ export class RtcSession {
     }
   }
 
-  /**
-   * Send a microphone PCM chunk (Int16Array buffer) on the mic DC.
-   * @param {ArrayBuffer} buf
-   * @returns {boolean}
-   */
-  sendMic(buf) {
-    if (!this.micDC || this.micDC.readyState !== 'open') return false;
-    try {
-      this.micDC.send(buf);
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /** Bytes received on the video DC so far (for the HUD bitrate estimate). */
+  /** Bytes received on the video DC so far (for the stats box). */
   async getVideoBytesReceived() {
     let bytes = 0;
     try {

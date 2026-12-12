@@ -1,14 +1,14 @@
 {
-  "name": "chiaki-web",
-  "short_name": "chiaki-web",
-  "description": "PlayStation Remote Play in the browser",
+  "name": "Couch",
+  "short_name": "Couch",
+  "description": "Play together, one turn at a time",
   "start_url": "./",
   "scope": "./",
   "display": "fullscreen",
   "display_override": ["fullscreen", "standalone"],
   "orientation": "landscape",
-  "background_color": "#0a0c10",
-  "theme_color": "#0a0c10",
+  "background_color": "#0e0e10",
+  "theme_color": "#0e0e10",
   "icons": [
     {
       "src": "assets/icon.svg",

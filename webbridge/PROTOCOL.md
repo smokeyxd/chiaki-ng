@@ -243,7 +243,7 @@ the contract as follows:
   keep re-sending state: every 50 ms while anything is held, as the stock
   client does (200 ms when idle).
 - No microphone: `micOn`/`micOff` and mic PCM (DC "mic", ws channel 0x03)
-  are discarded.
+  are discarded, and the page does not create that channel.
 - No other DataChannels: the bridge closes any channel the browser opens,
   and discards what it sends on "video".
 - No client login PIN: `pin` is discarded, and if the console asks for a
@@ -266,4 +266,5 @@ the contract as follows:
   intensity settings as the controller's power-reduction byte (values as
   in the desktop app). None are sent while the console has trigger effects
   off. The page writes them to a DualSense on WebHID and releases both
-  triggers (mode 0x05) when the session ends or the page closes.
+  triggers (mode 0x05) when the stream menu opens, the session ends or the
+  page closes.

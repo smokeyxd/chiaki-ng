@@ -1,300 +1,175 @@
 /**
- * virtual-gamepad.js — touch overlay for the stream view.
+ * virtual-gamepad.js — touch controls over the picture.
  *
- * Left virtual thumbstick (movement), right virtual thumbstick (camera look),
- * d-pad, right face-button cluster, shoulder zones and small system buttons.
- * Multi-touch correct via Pointer Events (each finger has its own pointerId;
- * every control captures its pointer). Writes its state into
- * InputManager.overlayState — the merger in input.js does the rest.
+ * Two thumbsticks, D-pad, face buttons, shoulders, stick clicks and the small
+ * system buttons. Multi-touch correct via Pointer Events (each finger has its
+ * own pointerId; every control captures its pointer). Writes its state into
+ * InputManager.overlayState — the merger in input.js does the rest, including
+ * the hint for a button that is off. Sizes and places are in app.css.
  */
 
 import { BTN } from './input.js';
+import { h, icon } from './ui.js';
 
 const STICK_MAX = 32767;
+const EXPO = 1.25; // >1 gently softens small movements, keeps full range at edge
 
-/** @param {string} tag @param {string} cls @param {string} [text] */
-function el(tag, cls, text) {
-  const n = document.createElement(tag);
-  n.className = cls;
-  if (text !== undefined) n.textContent = text;
-  return n;
-}
+/** Phones and tablets. A laptop with a touch screen keeps the computer's layout. */
+export const isTouchDevice = () => matchMedia('(pointer: coarse)').matches;
 
 export class VirtualGamepad {
-  /**
-   * @param {HTMLElement} parent — stream view container
-   * @param {import('./input.js').InputManager} input
-   */
   constructor(parent, input) {
     this.input = input;
-    this.pressed = new Set(); // chiaki flags held by touches
-    this.l2 = 0;
-    this.r2 = 0;
-    this.stick = { x: 0, y: 0 };   // left stick — movement (lx/ly)
-    this.rstick = { x: 0, y: 0 };  // right stick — camera look (rx/ry)
-    this._stickPointer = -1;
-    this._rstickPointer = -1;
+    this.pressed = new Set();
+    this.buttons = [];
+    this.sticks = [];
 
-    this.root = el('div', 'vpad');
-    this.root.setAttribute('aria-hidden', 'true');
-    parent.appendChild(this.root);
-
-    this._buildStick();
-    this._buildRightStick();
-    this._buildDpad();
-    this._buildFaceCluster();
-    this._buildShoulders();
-    this._buildSystemRow();
-
-    this.hide();
+    const left = this._stick('left');
+    const right = this._stick('right');
+    this.root = h('div', { class: 'vpad', 'aria-hidden': 'true', hidden: true },
+      h('div', { class: 'v-top left' }, this._button(BTN.L2, 'L2'), this._button(BTN.L1, 'L1')),
+      h('div', { class: 'v-top right' }, this._button(BTN.R1, 'R1'), this._button(BTN.R2, 'R2')),
+      left,
+      right,
+      h('div', { class: 'v-dpad' },
+        this._button(BTN.DPAD_UP, icon('dpad-up', 24), 'at-up'),
+        this._button(BTN.DPAD_LEFT, icon('dpad-left', 24), 'at-left'),
+        this._button(BTN.DPAD_RIGHT, icon('dpad-right', 24), 'at-right'),
+        this._button(BTN.DPAD_DOWN, icon('dpad-down', 24), 'at-down')),
+      h('div', { class: 'v-face' },
+        this._button(BTN.PYRAMID, icon('ps-triangle', 24), 'at-up'),
+        this._button(BTN.BOX, icon('ps-square', 24), 'at-left'),
+        this._button(BTN.MOON, icon('ps-circle', 24), 'at-right'),
+        this._button(BTN.CROSS, icon('ps-cross', 24), 'at-down')),
+      this._button(BTN.L3, 'L3', 'v-l3'),
+      this._button(BTN.R3, 'R3', 'v-r3'),
+      h('div', { class: 'v-system' },
+        h('div', { class: 'pair' }, this._button(BTN.SHARE, 'SHARE'), this._button(BTN.TOUCHPAD, 'PAD')),
+        h('div', { class: 'pair' }, this._button(BTN.PS, 'PS'), this._button(BTN.OPTIONS, 'OPT'))),
+      h('div', { class: 'no-room' },
+        h('p', { class: 'larger' }, 'Make the window larger or turn your phone sideways.'),
+        h('p', { class: 'turn' }, 'Turn your phone sideways.')));
+    this.setAllowed(~BTN.PS);
+    parent.append(this.root);
   }
 
-  show() {
-    this.root.classList.add('vpad-visible');
-  }
-
-  hide() {
-    this.root.classList.remove('vpad-visible');
-    this._resetAll();
-  }
-
-  get visible() {
-    return this.root.classList.contains('vpad-visible');
+  show(on) {
+    if (!on) {
+      for (const { node } of this.buttons) node.classList.remove('down');
+      for (const s of this.sticks) this._release(s);
+      this.pressed.clear();
+      this._publish();
+    }
+    this.root.hidden = !on;
   }
 
   destroy() {
+    this.show(false);
     this.root.remove();
   }
 
-  _resetAll() {
-    this.pressed.clear();
-    this.l2 = 0;
-    this.r2 = 0;
-    this.stick.x = 0;
-    this.stick.y = 0;
-    this.rstick.x = 0;
-    this.rstick.y = 0;
-    this._stickPointer = -1;
-    this._rstickPointer = -1;
-    if (this.nub) this.nub.style.transform = 'translate(0px, 0px)';
-    if (this.rnub) this.rnub.style.transform = 'translate(0px, 0px)';
-    this._publish();
+  setAllowed(mask) {
+    for (const { node, flag } of this.buttons) {
+      const off = !(mask & flag);
+      if (flag === BTN.PS) node.hidden = off;
+      else node.classList.toggle('off', off);
+      if (!off || !this.pressed.delete(flag)) continue;
+      node.classList.remove('down');
+      this._publish();
+    }
   }
 
   _publish() {
     let b = 0;
-    for (const f of this.pressed) b |= f;
+    for (const flag of this.pressed) b |= flag;
+    const [l, r] = this.sticks;
     this.input.overlayState = {
-      b,
-      l2: this.l2,
-      r2: this.r2,
-      lx: Math.round(this.stick.x * STICK_MAX),
-      ly: Math.round(this.stick.y * STICK_MAX), // positive = down
-      rx: Math.round(this.rstick.x * STICK_MAX),
-      ry: Math.round(this.rstick.y * STICK_MAX), // positive = down
+      b: b & 0xffff,
+      l2: b & BTN.L2 ? 255 : 0,
+      r2: b & BTN.R2 ? 255 : 0,
+      lx: Math.round(l.x * STICK_MAX),
+      ly: Math.round(l.y * STICK_MAX), // positive = down
+      rx: Math.round(r.x * STICK_MAX),
+      ry: Math.round(r.y * STICK_MAX), // positive = down
     };
   }
 
-  /**
-   * Wire a hold-to-press control.
-   * @param {HTMLElement} node
-   * @param {() => void} down @param {() => void} up
-   */
-  _pressable(node, down, up) {
+  _button(flag, glyph, place = '') {
+    const lock = icon('lock', 14);
+    lock.classList.add('lock');
+    const node = h('div', { class: 'vbtn ' + place }, h('span', { class: 'glyph' }, glyph), lock);
+    this.buttons.push({ node, flag });
     node.addEventListener('pointerdown', (e) => {
       e.preventDefault();
-      e.stopPropagation();
       try { node.setPointerCapture(e.pointerId); } catch { /* synthetic or stale pointer */ }
-      node.classList.add('vpad-active');
+      node.classList.add('down');
       this.input.onUserGesture();
-      down();
+      this.pressed.add(flag);
       this._publish();
     });
     const end = (e) => {
       e.preventDefault();
-      e.stopPropagation();
-      node.classList.remove('vpad-active');
-      up();
+      node.classList.remove('down');
+      this.pressed.delete(flag);
       this._publish();
     };
     node.addEventListener('pointerup', end);
     node.addEventListener('pointercancel', end);
+    return node;
   }
 
-  /** @param {HTMLElement} node @param {number} flag */
-  _button(node, flag) {
-    this._pressable(
-      node,
-      () => this.pressed.add(flag),
-      () => this.pressed.delete(flag),
-    );
-  }
-
-  /* ── thumbsticks ── */
-
-  _buildStick() {
-    this.nub = this._makeStick('vpad-lstick-zone', this.stick, 'left');
-  }
-
-  _buildRightStick() {
-    this.rnub = this._makeStick('vpad-rstick-zone', this.rstick, 'right');
-  }
-
-  /**
-   * Build a floating analog thumbstick.
-   * @param {string} zoneCls — CSS class positioning the touch zone
-   * @param {{x:number,y:number}} state — normalized axis output written here
-   * @param {'left'|'right'} which — selects the pointer-tracking field
-   * @returns {HTMLElement} the nub element (for reset transforms)
-   */
-  _makeStick(zoneCls, state, which) {
-    const ptrField = which === 'left' ? '_stickPointer' : '_rstickPointer';
-    const zone = el('div', `vpad-stick-zone ${zoneCls}`);
-    const base = el('div', 'vpad-stick-base');
-    const nub = el('div', 'vpad-stick-nub');
-    base.appendChild(nub);
-    zone.appendChild(base);
-    this.root.appendChild(zone);
-
-    const RADIUS = 60; // px of nub travel
-    const EXPO = 1.25; // >1 gently softens small movements, keeps full range at edge
+  _stick(side) {
+    const nub = h('div', { class: 'v-nub' });
+    const base = h('div', { class: 'v-base' });
+    const zone = h('div', { class: 'v-zone ' + side }, base, nub);
+    const s = { zone, nub, x: 0, y: 0, pointer: -1 };
+    this.sticks.push(s);
 
     const track = (e) => {
       const rect = base.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      let dx = e.clientX - cx;
-      let dy = e.clientY - cy;
-      const mag = Math.hypot(dx, dy);
-      if (mag > RADIUS) {
-        dx = (dx / mag) * RADIUS;
-        dy = (dy / mag) * RADIUS;
-      }
-      nub.style.transform = `translate(${dx}px, ${dy}px)`;
-      // Response shaping: a mild expo curve so the stick is a touch less twitchy.
-      // The nub tracks the finger linearly; only the emitted axes are shaped.
-      const m = Math.min(1, mag / RADIUS); // clamped deflection 0..1
-      const out = Math.pow(m, EXPO);
-      const len = Math.hypot(dx, dy) || 1; // unit direction from clamped offset
-      state.x = (dx / len) * out;
-      state.y = (dy / len) * out;
+      const radius = (rect.width / 2.7) * 1.3;
+      const dx = e.clientX - (rect.left + rect.width / 2);
+      const dy = e.clientY - (rect.top + rect.height / 2);
+      const mag = Math.hypot(dx, dy) || 1;
+      const deflection = Math.min(1, mag / radius);
+      nub.style.transform = `translate(${(dx / mag) * deflection * radius}px, ${(dy / mag) * deflection * radius}px)`;
+      // A mild expo curve makes the stick a touch less twitchy; the nub itself follows the finger linearly.
+      const out = Math.pow(deflection, EXPO);
+      s.x = (dx / mag) * out;
+      s.y = (dy / mag) * out;
       this._publish();
     };
 
     zone.addEventListener('pointerdown', (e) => {
       e.preventDefault();
-      e.stopPropagation();
-      if (this[ptrField] !== -1) return;
-      this[ptrField] = e.pointerId;
+      if (s.pointer !== -1) return;
+      s.pointer = e.pointerId;
       try { zone.setPointerCapture(e.pointerId); } catch { /* synthetic or stale pointer */ }
+      zone.classList.add('down');
       this.input.onUserGesture();
       track(e);
     });
     zone.addEventListener('pointermove', (e) => {
-      if (e.pointerId !== this[ptrField]) return;
+      if (e.pointerId !== s.pointer) return;
       e.preventDefault();
       track(e);
     });
     const release = (e) => {
-      if (e.pointerId !== this[ptrField]) return;
+      if (e.pointerId !== s.pointer) return;
       e.preventDefault();
-      this[ptrField] = -1;
-      state.x = 0;
-      state.y = 0;
-      nub.style.transform = 'translate(0px, 0px)';
+      this._release(s);
       this._publish();
     };
     zone.addEventListener('pointerup', release);
     zone.addEventListener('pointercancel', release);
-
-    return nub;
+    return zone;
   }
 
-  /* ── d-pad ── */
-
-  _buildDpad() {
-    const pad = el('div', 'vpad-dpad');
-    const dirs = [
-      ['up', BTN.DPAD_UP, '▲'],
-      ['left', BTN.DPAD_LEFT, '◀'],
-      ['right', BTN.DPAD_RIGHT, '▶'],
-      ['down', BTN.DPAD_DOWN, '▼'],
-    ];
-    for (const [name, flag, glyph] of dirs) {
-      const b = el('button', `vpad-btn vpad-dpad-${name}`, glyph);
-      b.type = 'button';
-      this._button(b, flag);
-      pad.appendChild(b);
-    }
-    this.root.appendChild(pad);
+  _release(s) {
+    s.pointer = -1;
+    s.x = 0;
+    s.y = 0;
+    s.nub.style.transform = '';
+    s.zone.classList.remove('down');
   }
-
-  /* ── face buttons ── */
-
-  _buildFaceCluster() {
-    const cluster = el('div', 'vpad-face');
-    const defs = [
-      ['pyramid', BTN.PYRAMID, '△'],
-      ['box', BTN.BOX, '□'],
-      ['moon', BTN.MOON, '○'],
-      ['cross', BTN.CROSS, '✕'],
-    ];
-    for (const [name, flag, glyph] of defs) {
-      const b = el('button', `vpad-btn vpad-face-${name}`, glyph);
-      b.type = 'button';
-      this._button(b, flag);
-      cluster.appendChild(b);
-    }
-    this.root.appendChild(cluster);
-  }
-
-  /* ── shoulders / triggers ── */
-
-  _buildShoulders() {
-    const defs = [
-      ['l2', 'L2', 'left', (v) => (this.l2 = v ? 255 : 0)],
-      ['l1', 'L1', 'left', null, BTN.L1],
-      ['r1', 'R1', 'right', null, BTN.R1],
-      ['r2', 'R2', 'right', (v) => (this.r2 = v ? 255 : 0)],
-    ];
-    const left = el('div', 'vpad-shoulders vpad-shoulders-left');
-    const right = el('div', 'vpad-shoulders vpad-shoulders-right');
-    for (const [name, label, side, setTrigger, flag] of defs) {
-      const b = el('button', `vpad-btn vpad-shoulder vpad-${name}`, label);
-      b.type = 'button';
-      if (setTrigger) {
-        this._pressable(b, () => setTrigger(true), () => setTrigger(false));
-      } else {
-        this._button(b, flag);
-      }
-      (side === 'left' ? left : right).appendChild(b);
-    }
-    this.root.appendChild(left);
-    this.root.appendChild(right);
-  }
-
-  /* ── share / touchpad / ps / options ── */
-
-  _buildSystemRow() {
-    const row = el('div', 'vpad-system');
-    const defs = [
-      ['SHARE', BTN.SHARE],
-      ['PAD', BTN.TOUCHPAD],
-      ['PS', BTN.PS],
-      ['OPT', BTN.OPTIONS],
-    ];
-    for (const [label, flag] of defs) {
-      const b = el('button', 'vpad-btn vpad-sys', label);
-      b.type = 'button';
-      this._button(b, flag);
-      row.appendChild(b);
-    }
-    this.root.appendChild(row);
-  }
-}
-
-/** True when this device should get the touch overlay by default. */
-export function isTouchDevice() {
-  const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
-  return coarse || (navigator.maxTouchPoints || 0) > 0;
 }

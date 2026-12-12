@@ -20,9 +20,9 @@ session; the browser is a thin client. Architecture modeled on
 - **Audio**: the Opus frames from libchiaki's audio sink are sent as a native
   **RTP Opus track** on the same PeerConnection — the browser's jitter
   buffer, in-band FEC and packet-loss concealment handle the lossy path.
-- **Input**: JSON over a reliable DataChannel; keyboard, mouse→touchpad,
-  Gamepad API (with rumble), and a multi-touch on-screen controller on
-  mobile. The bridge feeds `ChiakiControllerState`; libchiaki paces the wire.
+- **Input**: JSON over a reliable DataChannel; keyboard, Gamepad API (with
+  rumble), and a multi-touch on-screen controller on mobile. The bridge
+  feeds `ChiakiControllerState`; libchiaki paces the wire.
 - **Everything else** (discovery, wakeup, pairing/registration) is REST.
 
 See `PROTOCOL.md` for the exact wire contract.
@@ -58,15 +58,17 @@ Then open `http://localhost:9080/`. Options: `--http-port`, `--ws-port`,
 First-time setup, all from the web UI:
 
 1. Put the console into pairing mode (Settings → Remote Play → Link Device).
-2. "Register" on the console card: enter the PIN and your PSN Account ID
-   (base64, same value the chiaki-ng GUI uses).
+2. "Register" on the console card, or "Register a console" if it is not
+   listed: enter the PIN and your PSN Account ID (base64, same value the
+   chiaki-ng GUI uses).
 3. Connect.
 
 Config (registration keys) is stored in `~/.config/chiaki-web/config.json`.
 
-**Demo mode**: the "Demo" button streams an ffmpeg test pattern + Opus test
-tone through the full pipeline without a console — useful to validate a
-browser/network before touching real hardware.
+**Demo mode**: builds with `CHIAKI_WEBBRIDGE_DEMO=ON` answer a `start` message
+with `"demo": true` with an ffmpeg test pattern + Opus test tone through the
+full pipeline without a console — useful to validate a browser/network before
+touching real hardware. The page has no button for it.
 
 ## Exposing publicly (Cloudflare Tunnel)
 
@@ -92,7 +94,7 @@ the access token (required), your PSN account ID and Cloudflare TURN keys
 `CHIAKI_WEB_TOKEN=<secret>` in `.env` is the access token for everything that
 touches the console
 (`/api/hosts|wakeup|register|config|buttons|stop` via `X-Auth-Token`, and the
-`start` signaling message). The frontend prompts for
+`start` signaling message). The frontend asks for
 it once and stores it in localStorage. This is defense in depth — put a real
 auth gate (e.g. Cloudflare Access) in front for production use. Note that
 WebRTC media does not traverse the tunnel: the browser connects to the
@@ -130,8 +132,8 @@ LD_LIBRARY_PATH=/path/to/libnice-datachannel/lib ./chiaki-webbridge
   off, light, medium or strong; medium by default).
   Rumble maps to Gamepad `dual-rumble` where supported; Chrome offers none
   for a DualSense, so in Chrome and Edge the stream menu's Vibration entry
-  connects it over WebHID instead. With the DualSense on USB, that entry then
-  switches to full haptics: the page plays the console's haptics audio on
+  connects it over WebHID instead. With the DualSense on USB, Vibration mode
+  there switches to full haptics: the page plays the console's haptics audio on
   the controller's own haptics channels (3 and 4 of its sound output), as
   the desktop app does, and cuts the rumble made from it. Chrome may ask for
   the microphone first, since it names sound outputs and lets a page choose

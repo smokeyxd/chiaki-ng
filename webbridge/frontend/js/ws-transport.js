@@ -6,15 +6,13 @@
  * channel prefix (PROTOCOL.md "WebSocket transport"):
  *   0x01 bridge→browser  video: 17-byte fragment header + Annex-B AU
  *   0x02 bridge→browser  audio: interleaved s16le PCM (bridge decodes Opus)
- *   0x03 browser→bridge  mic:   48 kHz mono s16le PCM
  * Input/events are JSON text on the same socket ("t"-keyed).
  *
- * Exposes the same surface as RtcSession so app.js can treat both alike.
+ * Exposes the same surface as RtcSession so session.js can treat both alike.
  */
 
 const CHAN_VIDEO = 0x01;
 const CHAN_AUDIO = 0x02;
-const CHAN_MIC = 0x03;
 
 export class WsSession {
   /** @param {import('./signaling.js').Signaling} signaling */
@@ -67,14 +65,6 @@ export class WsSession {
     if (!this.signaling.ws || this.signaling.ws.readyState !== WebSocket.OPEN) return false;
     this.signaling.send(msg); // "t"-keyed: the bridge routes it to input
     return true;
-  }
-
-  /** @param {ArrayBuffer} buf mic PCM chunk @returns {boolean} */
-  sendMic(buf) {
-    const msg = new Uint8Array(1 + buf.byteLength);
-    msg[0] = CHAN_MIC;
-    msg.set(new Uint8Array(buf), 1);
-    return this.signaling.sendBinary(msg);
   }
 
   resumeAudio() {

@@ -392,7 +392,7 @@ bool BridgeServer::start()
 				: httplib::Server::HandlerResponse::Unhandled;
 	});
 	// The app is tiny and iterated on constantly; stale JS on phones (Safari
-	// caches hard) is far more expensive than re-fetching ~100 KB.
+	// caches hard) is far more expensive than re-fetching ~350 KB.
 	http->set_post_routing_handler([](const httplib::Request &, httplib::Response &res) {
 		res.set_header("Cache-Control", "no-store");
 		res.set_header("X-Frame-Options", "DENY");
