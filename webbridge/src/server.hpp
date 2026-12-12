@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "buttons.hpp"
 #include "config.hpp"
 #include "discoverymgr.hpp"
 #include "source.hpp"
@@ -10,8 +11,10 @@
 
 #include <rtc/rtc.hpp>
 
+#include <chrono>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -48,6 +51,11 @@ private:
 	{
 		std::shared_ptr<rtc::WebSocket> ws;
 		std::shared_ptr<Source> source;
+		uint64_t id = 0;
+		const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+		// Guarded by stream_mutex. Kept here so that it ends with the session:
+		// the next player always starts without PS.
+		bool ps_allowed = false;
 
 		std::mutex transport_mutex;
 		std::shared_ptr<Transport> transport;
@@ -71,6 +79,10 @@ private:
 	void start_stream(std::shared_ptr<rtc::WebSocket> ws, const nlohmann::json &msg);
 	void switch_transport(std::shared_ptr<rtc::WebSocket> ws, const nlohmann::json &msg);
 	void stop_stream(const std::shared_ptr<rtc::WebSocket> &ws, const std::string &reason, bool error, bool notify);
+	// Both: stream_mutex held.
+	uint32_t allowed_buttons(const Stream &s) const;
+	nlohmann::json buttons_state() const;
+	void send_allowed_buttons(const Stream &s); // without stream_mutex
 
 	Transport::Callbacks make_transport_callbacks(const std::shared_ptr<rtc::WebSocket> &ws,
 			const std::weak_ptr<Stream> &weak_stream, bool webrtc);
@@ -90,8 +102,12 @@ private:
 	std::thread http_thread;
 	std::unique_ptr<rtc::WebSocketServer> ws_server;
 
+	std::mutex buttons_mutex; // orders the "buttons" messages; taken before stream_mutex
 	std::mutex stream_mutex;
 	std::shared_ptr<Stream> stream; // null when idle
+	uint32_t blocked_buttons = kBlockedByDefault;
+	// Starts anywhere, so an id from before a restart does not match again.
+	uint64_t last_stream_id = (uint64_t)std::random_device{}() << 16;
 
 	// keep connected signaling clients alive (rtc::WebSocketServer hands out
 	// shared_ptrs but does not retain them)

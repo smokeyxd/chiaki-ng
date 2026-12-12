@@ -29,11 +29,16 @@ public:
 	// Sink must outlive the source or be safely disconnectable via stop().
 	virtual bool start(SourceSink sink, std::string &error) = 0;
 	virtual void stop() = 0;
-	// Ask the source to produce a recovery keyframe soon.
+	// Ask the source to produce a recovery keyframe soon. Called from the
+	// source's own media threads (transport need_idr callbacks).
 	virtual void request_idr() = 0;
+	// Same, for callers on other threads (e.g. the signaling thread) that may
+	// race with stop(); sources that need it serialize this with stop().
 	virtual void request_idr_locked() { request_idr(); }
 	// Input-DC JSON from the browser ("cs", "mo", "pin", "micOn", ...).
 	virtual void handle_input(const std::string &json) = 0;
+	// Buttons the owner allows right now (bits as in buttons.hpp, plus PS).
+	virtual void set_allowed_buttons(uint32_t mask) { (void)mask; }
 	// Microphone PCM from the browser: 48 kHz mono s16le, any whole number of
 	// samples per call (the source re-frames as needed).
 	virtual void handle_mic_pcm(const uint8_t *buf, size_t size)

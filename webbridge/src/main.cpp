@@ -67,7 +67,10 @@ static void load_dotenv(const std::string &path)
 		char *eq = strchr(s, '=');
 		if(!eq)
 			continue;
-		*eq = '\0';
+		char *end = eq;
+		while(end > s && (end[-1] == ' ' || end[-1] == '\t'))
+			end--;
+		*end = '\0';
 		char *v = eq + 1;
 		if(char *nl = strchr(v, '\n'))
 			*nl = '\0';

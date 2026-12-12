@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include "chiakisource.hpp"
+#include "buttons.hpp"
 #include "envflag.hpp"
 #include "log.hpp"
 #include "nalparse.hpp"
@@ -20,13 +21,7 @@ using nlohmann::json;
 namespace
 {
 
-constexpr uint32_t kButtonsAlwaysAllowed = CHIAKI_CONTROLLER_BUTTON_CROSS | CHIAKI_CONTROLLER_BUTTON_MOON
-	| CHIAKI_CONTROLLER_BUTTON_BOX | CHIAKI_CONTROLLER_BUTTON_PYRAMID
-	| CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT | CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT
-	| CHIAKI_CONTROLLER_BUTTON_DPAD_UP | CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN
-	| CHIAKI_CONTROLLER_BUTTON_L1 | CHIAKI_CONTROLLER_BUTTON_R1
-	| CHIAKI_CONTROLLER_BUTTON_L3 | CHIAKI_CONTROLLER_BUTTON_R3;
-constexpr uint32_t kButtonsNeverAllowed = CHIAKI_CONTROLLER_BUTTON_PS;
+constexpr uint32_t kTriggers = CHIAKI_CONTROLLER_ANALOG_BUTTON_L2 | CHIAKI_CONTROLLER_ANALOG_BUTTON_R2;
 
 constexpr size_t kMaxInputMessageBytes = 1024;
 constexpr double kInputRatePerSec = 300;
@@ -98,15 +93,13 @@ const char *intensity_name(ChiakiDualSenseEffectIntensity i)
 	}
 }
 
-}
+} // namespace
 
-ChiakiSource::ChiakiSource(ConsoleConfig console_, StreamProfile profile_, const std::array<uint8_t, 8> &psn_account_id_)
-	: console(std::move(console_)), profile(profile_), psn_account_id(psn_account_id_)
+ChiakiSource::ChiakiSource(ConsoleConfig console_, StreamProfile profile_, const std::array<uint8_t, 8> &psn_account_id_,
+		uint32_t allowed_buttons_)
+	: console(std::move(console_)), profile(profile_), psn_account_id(psn_account_id_), allowed_buttons(allowed_buttons_)
 {
 	chiaki_controller_state_set_idle(&controller_state);
-	allow_create = env_flag_on("CHIAKI_ALLOW_CREATE");
-	allow_options = env_flag_on("CHIAKI_ALLOW_OPTIONS");
-	allow_touchpad = env_flag_on("CHIAKI_ALLOW_TOUCHPAD");
 	report_ds4 = env_flag_on("CHIAKI_REPORT_DS4");
 	long deadman_ms = 300;
 	if(!env_int_in_range("CHIAKI_DEADMAN_MS", 100, 2000, 300, deadman_ms))
@@ -199,10 +192,7 @@ bool ChiakiSource::start(SourceSink sink_, std::string &error)
 	CHIAKI_LOGI(bridge_log(), "webbridge: session started to %s (%s, %ux%u@%u %s)",
 			console.host.c_str(), console.ps5 ? "PS5" : "PS4",
 			profile.width, profile.height, profile.fps, profile.hevc ? "hevc" : "h264");
-	CHIAKI_LOGI(bridge_log(), "webbridge: input policy: PS blocked, Create %s, Options %s, touchpad click %s, "
-			"mic off, login PIN off, dead-man %lld ms",
-			allow_create ? "allowed" : "blocked", allow_options ? "allowed" : "blocked",
-			allow_touchpad ? "allowed" : "blocked",
+	CHIAKI_LOGI(bridge_log(), "webbridge: input policy: mic off, login PIN off, dead-man %lld ms",
 			(long long)deadman_timeout.count());
 	if(report_ds4)
 		CHIAKI_LOGI(bridge_log(), "webbridge: controller reported as a DualShock 4 (CHIAKI_REPORT_DS4)");
@@ -544,16 +534,6 @@ void ChiakiSource::handle_controller_state(const json &j)
 	}
 
 	const uint32_t requested = (uint32_t)b->get<uint64_t>();
-	uint32_t allowed_mask = kButtonsAlwaysAllowed;
-	if(allow_create)
-		allowed_mask |= CHIAKI_CONTROLLER_BUTTON_SHARE;
-	if(allow_options)
-		allowed_mask |= CHIAKI_CONTROLLER_BUTTON_OPTIONS;
-	if(allow_touchpad)
-		allowed_mask |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
-	allowed_mask &= ~kButtonsNeverAllowed;
-	const uint32_t buttons = requested & allowed_mask;
-	const uint32_t blocked = requested & ~allowed_mask;
 
 	bool log_block = false;
 	unsigned block_count = 0;
@@ -563,9 +543,8 @@ void ChiakiSource::handle_controller_state(const json &j)
 		if(!started)
 			return;
 		ChiakiControllerState &s = controller_state;
-		if(buttons != s.buttons)
-			CHIAKI_LOGD(bridge_log(), "webbridge: buttons 0x%08x -> 0x%08x", s.buttons, buttons);
-		s.buttons = buttons;
+		const uint32_t buttons_before = s.buttons;
+		s.buttons = requested & ~kTriggers; // L2/R2 only count through their analog fields
 		s.l2_state = (uint8_t)clampd(l2, 0, 255);
 		s.r2_state = (uint8_t)clampd(r2, 0, 255);
 		s.left_x = (int16_t)clampd(lx, -32768, 32767);
@@ -574,6 +553,11 @@ void ChiakiSource::handle_controller_state(const json &j)
 		s.right_y = (int16_t)clampd(ry, -32768, 32767);
 		for(size_t i = 0; i < CHIAKI_CONTROLLER_TOUCHES_MAX; i++)
 			s.touches[i] = touches[i];
+		const uint32_t blocked = ((requested & ~kTriggers) | (s.l2_state ? CHIAKI_CONTROLLER_ANALOG_BUTTON_L2 : 0)
+				| (s.r2_state ? CHIAKI_CONTROLLER_ANALOG_BUTTON_R2 : 0)) & ~allowed_buttons;
+		drop_blocked();
+		if(s.buttons != buttons_before)
+			CHIAKI_LOGD(bridge_log(), "webbridge: buttons 0x%08x -> 0x%08x", buttons_before, s.buttons);
 		chiaki_session_set_controller_state(&session, &s);
 		const auto now = Clock::now();
 		last_controller_input = now;
@@ -594,8 +578,32 @@ void ChiakiSource::handle_controller_state(const json &j)
 		}
 	}
 	if(log_block)
-		CHIAKI_LOGW(bridge_log(), "webbridge: input filter blocked buttons 0x%x in %u message(s) "
-				"(PS=0x8000 Create=0x2000 Options=0x1000 Touchpad=0x4000)", block_bits, block_count);
+		CHIAKI_LOGW(bridge_log(), "webbridge: input filter blocked %s in %u message(s)",
+				button_list(block_bits).c_str(), block_count);
+}
+
+void ChiakiSource::drop_blocked()
+{
+	ChiakiControllerState &s = controller_state;
+	s.buttons &= allowed_buttons;
+	if(!(allowed_buttons & CHIAKI_CONTROLLER_ANALOG_BUTTON_L2))
+		s.l2_state = 0;
+	if(!(allowed_buttons & CHIAKI_CONTROLLER_ANALOG_BUTTON_R2))
+		s.r2_state = 0;
+	if(!(allowed_buttons & CHIAKI_CONTROLLER_BUTTON_TOUCHPAD))
+		for(auto &touch : s.touches)
+			touch.id = -1;
+}
+
+// Also lets go of a button that is held while it gets blocked, without waiting
+// for the page's next message.
+void ChiakiSource::set_allowed_buttons(uint32_t mask)
+{
+	std::lock_guard<std::mutex> lock(state_mutex);
+	allowed_buttons = mask;
+	drop_blocked();
+	if(started)
+		chiaki_session_set_controller_state(&session, &controller_state);
 }
 
 void ChiakiSource::handle_motion(const json &j)

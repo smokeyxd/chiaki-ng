@@ -49,7 +49,10 @@ ninja -C build chiaki-webbridge
 ./build/webbridge/chiaki-webbridge
 ```
 
-Then open `http://<bridge-host>:9080/`. Options: `--http-port`, `--ws-port`,
+Set `CHIAKI_WEB_TOKEN` in `.env` first (see `.env.example`). The page sends no
+ticket, so without a gateway also set `CHIAKI_DEV_NO_TICKETS=1`.
+
+Then open `http://localhost:9080/`. Options: `--http-port`, `--ws-port`,
 `--bind`, `--frontend <dir>`, `--config <file>`, `--verbose`.
 
 First-time setup, all from the web UI:
@@ -83,12 +86,13 @@ ingress:
 ```
 
 Copy `.env.example` to `.env` (in the bridge's working directory) to configure
-optional credentials — PSN account ID, an access token, and Cloudflare TURN
-keys. `.env` is gitignored; keep real secrets out of the tree.
+the access token (required), your PSN account ID and Cloudflare TURN keys
+(optional). `.env` is gitignored; keep real secrets out of the tree.
 
-Set `CHIAKI_WEB_TOKEN=<secret>` in `.env` to require an access token for
-everything that touches the console (`/api/hosts|wakeup|register|config` via
-`X-Auth-Token`, and the `start` signaling message). The frontend prompts for
+`CHIAKI_WEB_TOKEN=<secret>` in `.env` is the access token for everything that
+touches the console
+(`/api/hosts|wakeup|register|config|buttons|stop` via `X-Auth-Token`, and the
+`start` signaling message). The frontend prompts for
 it once and stores it in localStorage. This is defense in depth — put a real
 auth gate (e.g. Cloudflare Access) in front for production use. Note that
 WebRTC media does not traverse the tunnel: the browser connects to the

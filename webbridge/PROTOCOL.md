@@ -172,7 +172,8 @@ the contract as follows:
   libdatachannel does not expose the `Host` value on the signaling socket,
   so the `Origin` check is what stops browsers there. HTTP serves one
   request per connection (`Connection: close`).
-- Switches (`CHIAKI_ALLOW_*`, `CHIAKI_DEV_NO_TICKETS`, `CHIAKI_FORCE_RELAY`)
+- Switches (`CHIAKI_ALLOW_WS_TRANSPORT`, `CHIAKI_DEV_NO_TICKETS`,
+  `CHIAKI_FORCE_RELAY`, `CHIAKI_REPORT_DS4`)
   accept only 1/true/yes/on or 0/false/no/off; any other value stops the
   bridge from starting.
 - `CHIAKI_WEB_TOKEN` (at least 32 characters, only `A-Z a-z 0-9 - _`) is
@@ -204,10 +205,37 @@ the contract as follows:
   (default OFF). `"transport": "ws"` and `switchTransport` only work with
   `CHIAKI_ALLOW_WS_TRANSPORT=1`. Without it, `switchTransport` ends the
   session with `quit "ws transport disabled"`.
-- Input DC, enforced by the bridge: PS is never forwarded. Create/Share,
-  Options and the touchpad click are forwarded only with
-  `CHIAKI_ALLOW_CREATE=1` / `CHIAKI_ALLOW_OPTIONS=1` /
-  `CHIAKI_ALLOW_TOUCHPAD=1`. Unknown bits are
+- The owner decides which buttons reach the console and can end a session.
+  Like every REST call but `GET /api/info`, these need the token, in the
+  `X-Auth-Token` header. They are for the owner only: whatever relays a
+  player's messages must never pass them on, and no message from a player
+  changes the rules.
+  - `GET /api/buttons` → `{ "buttons": [every name], "blocked": [names],
+    "ps": bool, "session": number|null, "seconds": number|null }`. The names
+    are `cross`, `circle`, `square`, `triangle`, `up`, `down`, `left`,
+    `right`, `l1`, `r1`, `l2`, `r2`, `l3`, `r3`, `create`, `options` and
+    `touchpad` (the click and the finger). `session` is the running one and
+    `seconds` how long it has been running.
+  - `POST /api/buttons` `{ "blocked": [names], "ps": bool, "session": number }`
+    → `200` with the same object as `GET`. `blocked` replaces the list and
+    lasts until the bridge stops; `[]` allows everything but PS. `ps` is a
+    switch of its own, because PS opens the console's menu (store, settings,
+    users): it starts off in every session and ends with it. `"ps": true`
+    needs the `session` it is meant for, else `409`; `"ps": false` always
+    works. `session` is only looked at for `"ps": true`: a list is for
+    whoever plays. `blocked` or `ps` can be left out. Anything else that is
+    unknown or malformed gets `400` and changes nothing.
+  - Changes work at once, also mid-session: a button that is held while it
+    gets blocked is let go.
+  - The list starts as `CHIAKI_BLOCKED_BUTTONS` (default
+    `create,options,touchpad`).
+  - `POST /api/stop` `{}` → `204`, also when nothing runs. The player gets
+    `{ "type": "quit", "reason": "stopped by the owner", "error": false }`.
+- bridge → `{ "type": "buttons", "allowed": u32 }` on the signaling socket,
+  after `streamInfo` and on every change: the buttons that work now, as the
+  bits of `b` above plus L2 1<<16 and R2 1<<17, so the page can say which
+  ones are off.
+- Input DC, enforced by the bridge: blocked buttons and unknown bits are
   dropped. Values are clamped. Messages over 1 KiB, malformed messages
   and floods (more than 300 msgs/s, burst 60) are dropped, and `idr` is
   limited to one every 500 ms. With no `cs` for `CHIAKI_DEADMAN_MS`

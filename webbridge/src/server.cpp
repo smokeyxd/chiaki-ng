@@ -73,6 +73,21 @@ static std::string trim_ascii(const std::string &s)
 	return s.substr(b, s.find_last_not_of(" \t") - b + 1);
 }
 
+static std::vector<std::string> split_list(const std::string &list)
+{
+	std::vector<std::string> out;
+	size_t pos = 0;
+	while(pos <= list.size())
+	{
+		const size_t comma = std::min(list.find(',', pos), list.size());
+		const std::string item = to_lower_ascii(trim_ascii(list.substr(pos, comma - pos)));
+		if(!item.empty())
+			out.push_back(item);
+		pos = comma + 1;
+	}
+	return out;
+}
+
 static std::string log_safe(const std::string &s, size_t max_len)
 {
 	std::string out;
@@ -262,8 +277,7 @@ bool BridgeServer::start()
 		}
 	}
 
-	for(const char *name : {"CHIAKI_ALLOW_CREATE", "CHIAKI_ALLOW_OPTIONS", "CHIAKI_ALLOW_TOUCHPAD", "CHIAKI_ALLOW_WS_TRANSPORT",
-			"CHIAKI_DEV_NO_TICKETS", "CHIAKI_FORCE_RELAY", "CHIAKI_REPORT_DS4"})
+	for(const char *name : {"CHIAKI_ALLOW_WS_TRANSPORT", "CHIAKI_DEV_NO_TICKETS", "CHIAKI_FORCE_RELAY", "CHIAKI_REPORT_DS4"})
 	{
 		if(env_flag_value(name) == EnvFlag::Invalid)
 		{
@@ -271,6 +285,27 @@ bool BridgeServer::start()
 			return false;
 		}
 	}
+	// Only the word "none" allows everything: an empty or mistyped list must
+	// not open a button by accident.
+	if(const char *v = std::getenv("CHIAKI_BLOCKED_BUTTONS"); v && *v)
+	{
+		const auto names = split_list(v);
+		const bool none = names.size() == 1 && names[0] == "none";
+		bool valid = !names.empty();
+		blocked_buttons = 0;
+		for(const auto &name : names)
+		{
+			blocked_buttons |= button_bit(name);
+			valid = valid && (none || button_bit(name));
+		}
+		if(!valid)
+		{
+			CHIAKI_LOGE(bridge_log(), "webbridge: CHIAKI_BLOCKED_BUTTONS must be \"none\" or a comma-separated list of: %s "
+					"(PS has its own switch and starts blocked)", button_list(kAllButtons).c_str());
+			return false;
+		}
+	}
+	CHIAKI_LOGI(bridge_log(), "webbridge: buttons blocked at the start: %s; PS blocked", button_list(blocked_buttons).c_str());
 	{
 		long deadman_ms = 0;
 		if(!env_int_in_range("CHIAKI_DEADMAN_MS", 100, 2000, 300, deadman_ms))
@@ -311,21 +346,9 @@ bool BridgeServer::start()
 	allowed_origins.clear();
 	for(const auto &h : allowed_http_hosts)
 		allowed_origins.push_back("http://" + h);
-	if(const char *extra = std::getenv("CHIAKI_ALLOWED_ORIGINS"); extra && *extra)
-	{
-		const std::string list = extra;
-		size_t pos = 0;
-		while(pos <= list.size())
-		{
-			size_t comma = list.find(',', pos);
-			if(comma == std::string::npos)
-				comma = list.size();
-			const std::string origin = to_lower_ascii(trim_ascii(list.substr(pos, comma - pos)));
-			if(!origin.empty())
-				allowed_origins.push_back(origin);
-			pos = comma + 1;
-		}
-	}
+	if(const char *extra = std::getenv("CHIAKI_ALLOWED_ORIGINS"))
+		for(const auto &origin : split_list(extra))
+			allowed_origins.push_back(origin);
 
 	// best-effort; REST still works without it. Registered consoles get
 	// direct unicast pings in case broadcast doesn't reach them.
@@ -539,6 +562,118 @@ void BridgeServer::setup_rest()
 		std::lock_guard<std::mutex> lock(config.mutex);
 		res.set_content(config.sanitized().dump(), "application/json");
 	});
+
+	// The owner's controls. They are REST only: a player reaches the signaling
+	// socket and the data channels, never this.
+	http->Get("/api/buttons", [this](const httplib::Request &req, httplib::Response &res) {
+		if(reject_unauthorized(req, res))
+			return;
+		std::lock_guard<std::mutex> lock(stream_mutex);
+		res.set_content(buttons_state().dump(), "application/json");
+	});
+
+	http->Post("/api/buttons", [this](const httplib::Request &req, httplib::Response &res) {
+		if(reject_by_gate(req, res) || reject_unauthorized(req, res))
+			return;
+		auto fail = [&res](int status, const char *error) {
+			res.status = status;
+			res.set_content(json{{"error", error}}.dump(), "application/json");
+		};
+		const json j = json::parse(req.body, nullptr, false);
+		if(!j.is_object() || (!j.contains("blocked") && !j.contains("ps")))
+			return fail(400, "blocked or ps required");
+		// A mistyped field must not look like the button got blocked.
+		for(const auto &item : j.items())
+			if(item.key() != "blocked" && item.key() != "ps" && item.key() != "session")
+				return fail(400, "unknown field");
+		uint32_t blocked = 0;
+		const auto list = j.find("blocked");
+		if(list != j.end())
+		{
+			if(!list->is_array())
+				return fail(400, "blocked must be a list of button names");
+			for(const auto &name : *list)
+			{
+				const uint32_t bit = name.is_string() ? button_bit(name.get<std::string>()) : 0;
+				if(!bit)
+					return fail(400, "unknown button name");
+				blocked |= bit;
+			}
+		}
+		const auto ps = j.find("ps");
+		if(ps != j.end() && !ps->is_boolean())
+			return fail(400, "ps must be true or false");
+
+		std::shared_ptr<Stream> s;
+		std::string now_blocked;
+		bool ps_on = false;
+		{
+			std::lock_guard<std::mutex> lock(stream_mutex);
+			s = stream;
+			// Switching PS on names the session it is for, so a click meant for one
+			// player cannot reach the next one. Switching it off always works.
+			if(ps != j.end() && ps->get<bool>())
+			{
+				const auto id = j.find("session");
+				if(!s || id == j.end() || !id->is_number_unsigned() || id->get<uint64_t>() != s->id)
+					return fail(409, "not the running session");
+			}
+			if(list != j.end())
+				blocked_buttons = blocked;
+			if(s)
+			{
+				if(ps != j.end())
+					s->ps_allowed = ps->get<bool>();
+				ps_on = s->ps_allowed;
+				s->source->set_allowed_buttons(allowed_buttons(*s));
+			}
+			now_blocked = button_list(blocked_buttons);
+			res.set_content(buttons_state().dump(), "application/json");
+		}
+		// Both can wait for somebody else, and the next call must not wait with them.
+		if(s)
+			send_allowed_buttons(*s);
+		CHIAKI_LOGI(bridge_log(), "webbridge: owner set the buttons: blocked %s; PS %s", now_blocked.c_str(),
+				ps_on ? "ALLOWED until this session ends" : "blocked");
+	});
+
+	http->Post("/api/stop", [this](const httplib::Request &req, httplib::Response &res) {
+		if(reject_by_gate(req, res) || reject_unauthorized(req, res))
+			return;
+		stop_stream(nullptr, "stopped by the owner", false, true);
+		res.status = 204;
+	});
+}
+
+uint32_t BridgeServer::allowed_buttons(const Stream &s) const
+{
+	return (kAllButtons & ~blocked_buttons) | (s.ps_allowed ? CHIAKI_CONTROLLER_BUTTON_PS : 0);
+}
+
+json BridgeServer::buttons_state() const
+{
+	using namespace std::chrono;
+	return {
+		{"buttons", button_names(kAllButtons)},
+		{"blocked", button_names(blocked_buttons)},
+		{"ps", stream && stream->ps_allowed},
+		{"session", stream ? json(stream->id) : json(nullptr)},
+		{"seconds", stream ? json(duration_cast<seconds>(steady_clock::now() - stream->started).count()) : json(nullptr)},
+	};
+}
+
+// Tells the page which buttons work. Never with stream_mutex held: if the socket
+// is closing, sending waits for a lock that libdatachannel holds while it runs
+// our onClosed, and that one waits for stream_mutex.
+void BridgeServer::send_allowed_buttons(const Stream &s)
+{
+	std::lock_guard<std::mutex> order(buttons_mutex); // the last message has the newest state
+	uint32_t allowed;
+	{
+		std::lock_guard<std::mutex> lock(stream_mutex);
+		allowed = allowed_buttons(s);
+	}
+	ws_send_json(s.ws, {{"type", "buttons"}, {"allowed", allowed}});
 }
 
 void BridgeServer::on_ws_client(std::shared_ptr<rtc::WebSocket> ws)
@@ -597,7 +732,7 @@ void BridgeServer::on_ws_client(std::shared_ptr<rtc::WebSocket> ws)
 			return;
 		if(std::holds_alternative<rtc::binary>(msg))
 		{
-			// ws transport upstream data (mic PCM)
+			// ws transport upstream data (mic PCM; discarded by the source)
 			const auto &b = std::get<rtc::binary>(msg);
 			if(b.size() > kMaxSignalingMessageBytes)
 				return;
@@ -745,6 +880,7 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 
 	auto s = std::make_shared<Stream>();
 	s->ws = ws;
+	s->id = ++last_stream_id;
 
 	bool demo = msg.value("demo", false);
 	if(demo)
@@ -771,7 +907,8 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 			}
 			console = *c;
 		}
-		s->source = std::make_shared<ChiakiSource>(console, profile, config.psn_account_id);
+		s->source = std::make_shared<ChiakiSource>(console, profile, config.psn_account_id, allowed_buttons(*s));
+		CHIAKI_LOGI(bridge_log(), "webbridge: buttons blocked: %s; PS blocked", button_list(blocked_buttons).c_str());
 	}
 
 	auto weak_ws = std::weak_ptr<rtc::WebSocket>(ws);
@@ -843,6 +980,7 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 		{"height", profile.height},
 		{"fps", profile.fps},
 	});
+	ws_send_json(ws, {{"type", "buttons"}, {"allowed", allowed_buttons(*s)}});
 
 	std::string error;
 	if(!s->source->start(sink, error))

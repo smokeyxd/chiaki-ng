@@ -20,7 +20,8 @@
 class ChiakiSource : public Source
 {
 public:
-	ChiakiSource(ConsoleConfig console, StreamProfile profile, const std::array<uint8_t, 8> &psn_account_id);
+	ChiakiSource(ConsoleConfig console, StreamProfile profile, const std::array<uint8_t, 8> &psn_account_id,
+			uint32_t allowed_buttons);
 	~ChiakiSource() override;
 
 	bool start(SourceSink sink, std::string &error) override;
@@ -28,6 +29,7 @@ public:
 	void request_idr() override;
 	void request_idr_locked() override;
 	void handle_input(const std::string &json) override;
+	void set_allowed_buttons(uint32_t mask) override;
 
 	bool hevc() const { return profile.hevc; }
 
@@ -42,6 +44,7 @@ private:
 
 	void handle_controller_state(const nlohmann::json &j);
 	void handle_motion(const nlohmann::json &j);
+	void drop_blocked(); // state_mutex held
 	void note_dropped(const char *why);
 	void deadman_loop();
 	void stop_deadman();
@@ -63,13 +66,11 @@ private:
 
 	SourceSink sink;
 
-	bool allow_create = false;
-	bool allow_options = false;
-	bool allow_touchpad = false;
 	std::chrono::milliseconds deadman_timeout{300};
 	bool report_ds4 = false;
 
 	std::mutex state_mutex;
+	uint32_t allowed_buttons;
 	ChiakiControllerState controller_state{};
 	Clock::time_point last_controller_input{};
 	bool neutral = true;
