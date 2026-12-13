@@ -97,7 +97,7 @@ document.addEventListener('keydown', (e) => {
 let lock = null;
 let asking = false; // one at a time: a second lock that nobody knows of would keep the screen on for good
 
-const waits = () => !session && !!(state?.place || state?.mine);
+const waits = () => !session && !!(state?.place || (state?.mine && !state.mine.play));
 
 /** A phone that goes dark drops out of the line. During a game the session keeps the screen on. */
 async function keepAwake() {
