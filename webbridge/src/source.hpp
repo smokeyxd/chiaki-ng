@@ -35,6 +35,9 @@ public:
 	// Same, for callers on other threads (e.g. the signaling thread) that may
 	// race with stop(); sources that need it serialize this with stop().
 	virtual void request_idr_locked() { request_idr(); }
+	// Same, for those who only watch: the player's picture must not stop for
+	// it, and asking too often does nothing.
+	virtual void request_idr_for_viewers() { request_idr(); }
 	// Input-DC JSON from the browser ("cs", "mo", "pin", "micOn", ...).
 	virtual void handle_input(const std::string &json) = 0;
 	// Buttons the owner allows right now (bits as in buttons.hpp, plus PS).

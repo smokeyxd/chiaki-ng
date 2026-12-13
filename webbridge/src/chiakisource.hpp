@@ -28,6 +28,7 @@ public:
 	void stop() override;
 	void request_idr() override;
 	void request_idr_locked() override;
+	void request_idr_for_viewers() override;
 	void handle_input(const std::string &json) override;
 	void set_allowed_buttons(uint32_t mask) override;
 
@@ -77,6 +78,7 @@ private:
 	double bucket_tokens = 0;
 	Clock::time_point bucket_last{};
 	Clock::time_point last_idr_request{};
+	Clock::time_point last_viewer_idr_request{};
 	Clock::time_point drop_log_at{};
 	unsigned dropped_since_log = 0;
 	Clock::time_point block_log_at{};

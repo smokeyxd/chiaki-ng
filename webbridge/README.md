@@ -96,7 +96,7 @@ the access token (required), your PSN account ID and Cloudflare TURN keys
 
 `CHIAKI_WEB_TOKEN=<secret>` in `.env` is the access token for everything that
 touches the console
-(`/api/hosts|wakeup|register|config|buttons|stop` via `X-Auth-Token`, and the
+(`/api/hosts|wakeup|register|config|buttons|stop|watch` via `X-Auth-Token`, and the
 `start` signaling message). The frontend asks for
 it once and stores it in localStorage. This is defense in depth — put a real
 auth gate (e.g. Cloudflare Access) in front for production use. Note that

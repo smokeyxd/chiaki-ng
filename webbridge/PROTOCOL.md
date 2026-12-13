@@ -240,6 +240,36 @@ the contract as follows:
     `create,options,touchpad`).
   - `POST /api/stop` `{}` → `204`, also when nothing runs. The player gets
     `{ "type": "quit", "reason": "stopped by the owner", "error": false }`.
+- Watching: the bridge sends one copy of the running game to Cloudflare's SFU,
+  which hands it on to everybody who watches. Needs the token as above. The
+  offer names this machine's addresses: it is for Cloudflare only, never for a
+  page.
+  - `POST /api/watch` has exactly one of these bodies:
+    - `{ "on": true }` → `200 { "sdp", "video", "audio" }`: a complete offer
+      and the `mid` of each track. It replaces the one before, which is closed
+      first. `409` when no game runs, or when its picture is not H.264; `500`
+      when no offer could be made.
+    - `{ "answer": "<sdp>" }` → `204` once it is connected. `504` when it is
+      not after 6 s, or ends meanwhile; it is closed then. `409` when nothing
+      was offered, `400` when it is not an answer to the offer (or a second
+      one), which changes nothing.
+    - `{ "on": false }` → `204`, also when there was none.
+    Anything else gets `400`, a body over 32 KiB `413`.
+  - The PeerConnection has two sendonly tracks, both with their SSRC in the
+    offer, no DataChannel and no ICE servers (Cloudflare can be reached from
+    everywhere). `CHIAKI_FORCE_RELAY` is for players and changes nothing here.
+    Video is H.264, payload type 96, `42e01f`, packetization mode 1; the
+    stream itself says what it really is (the log has it, once per
+    connection). It answers NACKs and is paced at 40 Mbit/s. Audio is Opus,
+    payload type 111, the console's own frames.
+  - Nothing is sent before it is connected and a keyframe came. A PLI or FIR
+    leads to a request for a keyframe, at most one every 5 s for all who watch;
+    one that comes too early is kept until then. Unlike a player's `idr` it
+    discards no frames.
+  - It ends with the game, after the console's goodbye. When the SFU is gone
+    without a word, sending stops after about a minute.
+  - The player comes first: frames are only copied on the console's thread, and
+    dropped (up to the next keyframe) if they cannot be sent.
 - bridge → `{ "type": "buttons", "allowed": u32 }` on the signaling socket,
   after `streamInfo` and on every change: the buttons that work now, as the
   bits of `b` above plus L2 1<<16 and R2 1<<17, so the page can say which

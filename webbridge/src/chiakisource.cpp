@@ -27,6 +27,7 @@ constexpr size_t kMaxInputMessageBytes = 1024;
 constexpr double kInputRatePerSec = 300;
 constexpr double kInputBurst = 60;
 constexpr auto kIdrMinInterval = std::chrono::milliseconds(500);
+constexpr auto kViewerIdrMinInterval = std::chrono::seconds(5);
 constexpr auto kLogInterval = std::chrono::seconds(1);
 constexpr auto kDeadmanLogInterval = std::chrono::seconds(10);
 constexpr auto kDeadmanTick = std::chrono::milliseconds(50);
@@ -246,6 +247,20 @@ void ChiakiSource::request_idr_locked()
 	std::lock_guard<std::mutex> lock(state_mutex);
 	if(started)
 		request_idr();
+}
+
+// Not request_idr(): that one discards the player's frames until the keyframe
+// is there, which is right only for a player who cannot decode them anyway.
+void ChiakiSource::request_idr_for_viewers()
+{
+	std::lock_guard<std::mutex> lock(state_mutex);
+	const auto now = Clock::now();
+	if(!started || now - last_viewer_idr_request < kViewerIdrMinInterval)
+		return;
+	last_viewer_idr_request = now;
+	const ChiakiErrorCode err = chiaki_session_request_idr(&session);
+	if(err != CHIAKI_ERR_SUCCESS)
+		CHIAKI_LOGW(bridge_log(), "webbridge: IDR request for the viewers failed: %s", chiaki_error_string(err));
 }
 
 bool ChiakiSource::video_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)

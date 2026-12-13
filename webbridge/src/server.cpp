@@ -401,7 +401,7 @@ bool BridgeServer::start()
 
 	// --- HTTP: static frontend + REST
 	http = std::make_unique<httplib::Server>();
-	http->set_payload_max_length(16 * 1024);
+	http->set_payload_max_length(32 * 1024);
 	http->set_keep_alive_max_count(1);
 	http->set_exception_handler([](const httplib::Request &, httplib::Response &res, std::exception_ptr) {
 		res.status = 500;
@@ -666,6 +666,103 @@ void BridgeServer::setup_rest()
 		stop_stream(nullptr, "stopped by the owner", false, true);
 		res.status = 204;
 	});
+
+	http->Post("/api/watch", [this](const httplib::Request &req, httplib::Response &res) {
+		if(reject_by_gate(req, res) || reject_unauthorized(req, res))
+			return;
+		handle_watch(req, res);
+	});
+}
+
+// The game for everybody who watches, through Cloudflare's SFU (PROTOCOL.md).
+// It waits for the network, so never with a lock of ours held.
+void BridgeServer::handle_watch(const httplib::Request &req, httplib::Response &res)
+{
+	auto fail = [&res](int status, const char *error) {
+		res.status = status;
+		res.set_content(json{{"error", error}}.dump(), "application/json");
+	};
+	const json j = json::parse(req.body, nullptr, false);
+	const auto on = j.find("on"), answer = j.find("answer");
+	const bool has_on = j.is_object() && on != j.end() && on->is_boolean();
+	if(!j.is_object() || j.size() != 1 || (!has_on && (answer == j.end() || !answer->is_string())))
+		return fail(400, "on (true or false) or answer required");
+
+	std::shared_ptr<Stream> s;
+	{
+		std::lock_guard<std::mutex> lock(stream_mutex);
+		s = stream;
+	}
+	if(has_on && !on->get<bool>())
+	{
+		std::shared_ptr<Broadcast> old;
+		if(s && s->swap_broadcast(old) && old)
+			old->close();
+		res.status = 204;
+		return;
+	}
+	if(!s)
+		return fail(409, "no game is running");
+	if(has_on)
+	{
+		if(s->hevc)
+			return fail(409, "the picture is not H.264");
+		const auto next = std::make_shared<Broadcast>([source = std::weak_ptr<Source>(s->source)] {
+			if(auto src = source.lock())
+				src->request_idr_for_viewers();
+		});
+		auto old = next;
+		if(!s->swap_broadcast(old))
+			return fail(409, "no game is running");
+		if(old)
+			old->close();
+		try
+		{
+			const auto offer = next->offer();
+			res.set_content(json{{"sdp", offer.sdp}, {"video", offer.video_mid}, {"audio", offer.audio_mid}}.dump(), "application/json");
+		}
+		catch(const std::exception &e)
+		{
+			CHIAKI_LOGE(bridge_log(), "webbridge: watching: no offer: %s", e.what());
+			next->close();
+			fail(500, "no offer");
+		}
+		return;
+	}
+	std::shared_ptr<Broadcast> b;
+	{
+		std::lock_guard<std::mutex> lock(s->broadcast_mutex);
+		b = s->broadcast;
+	}
+	if(!b)
+		return fail(409, "nothing was offered");
+	try
+	{
+		if(!b->answer(answer->get<std::string>()))
+			return fail(504, "no connection");
+		res.status = 204;
+	}
+	catch(const std::exception &e)
+	{
+		CHIAKI_LOGW(bridge_log(), "webbridge: watching: answer refused: %s", log_safe(e.what(), 200).c_str());
+		fail(400, "not an answer to the offer");
+	}
+}
+
+void BridgeServer::Stream::end()
+{
+	if(source)
+		source->stop();
+	if(auto t = get_transport())
+		t->close();
+	std::shared_ptr<Broadcast> b;
+	{
+		std::lock_guard<std::mutex> lock(broadcast_mutex);
+		ended = true;
+		b.swap(broadcast);
+	}
+	if(b)
+		b->close();
 }
 
 uint32_t BridgeServer::allowed_buttons(const Stream &s) const
@@ -799,12 +896,7 @@ void BridgeServer::on_ws_client(std::shared_ptr<rtc::WebSocket> ws)
 		{
 			CHIAKI_LOGI(bridge_log(), "webbridge: streaming client disconnected, stopping session");
 			// this is a libdatachannel callback thread; teardown elsewhere
-			std::thread([s]() {
-				if(s->source)
-					s->source->stop();
-				if(auto t = s->get_transport())
-					t->close();
-			}).detach();
+			std::thread([s]() { s->end(); }).detach();
 		}
 	});
 }
@@ -959,11 +1051,18 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 		s->transport = std::make_shared<WsTransport>(make_transport_callbacks(ws, weak_stream, false));
 	}
 
+	s->hevc = profile.hevc;
+
 	SourceSink sink;
 	sink.video_frame = [weak_stream](const uint8_t *buf, size_t size, bool key) {
 		if(auto s = weak_stream.lock())
+		{
 			if(auto t = s->get_transport())
 				t->send_video(buf, size, key);
+			std::lock_guard<std::mutex> lock(s->broadcast_mutex);
+			if(s->broadcast)
+				s->broadcast->send_video(buf, size);
+		}
 	};
 	sink.audio_header = [weak_stream](unsigned rate, unsigned ch, unsigned spf) {
 		if(auto s = weak_stream.lock())
@@ -980,8 +1079,13 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 	};
 	sink.audio_frame = [weak_stream](const uint8_t *buf, size_t size) {
 		if(auto s = weak_stream.lock())
+		{
 			if(auto t = s->get_transport())
 				t->send_audio(buf, size);
+			std::lock_guard<std::mutex> lock(s->broadcast_mutex);
+			if(s->broadcast)
+				s->broadcast->send_audio(buf, size);
+		}
 	};
 	sink.event = [weak_stream](const std::string &json_msg) {
 		if(auto s = weak_stream.lock())
@@ -1162,10 +1266,7 @@ void BridgeServer::stop_stream(const std::shared_ptr<rtc::WebSocket> &ws, const 
 		stream.reset();
 	}
 	CHIAKI_LOGI(bridge_log(), "webbridge: stopping stream: %s", reason.c_str());
-	if(s->source)
-		s->source->stop();
-	if(auto t = s->get_transport())
-		t->close();
+	s->end();
 	if(notify)
 		ws_send_json(s->ws, {{"type", "quit"}, {"reason", reason}, {"error", error}});
 }

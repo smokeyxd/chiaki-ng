@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "broadcast.hpp"
 #include "buttons.hpp"
 #include "config.hpp"
 #include "discoverymgr.hpp"
@@ -64,14 +65,34 @@ private:
 		std::mutex audio_mutex;
 		unsigned audio_rate = 0, audio_channels = 0, audio_spf = 0;
 
+		// What those who watch get; null while nobody does. The media threads
+		// take the mutex for every frame, so nobody may wait while holding it.
+		std::mutex broadcast_mutex;
+		std::shared_ptr<Broadcast> broadcast;
+		bool ended = false;
+		bool hevc = false;
+
 		std::shared_ptr<Transport> get_transport()
 		{
 			std::lock_guard<std::mutex> lock(transport_mutex);
 			return transport;
 		}
+
+		// Returns the one before, for the caller to close. false: the game is over.
+		bool swap_broadcast(std::shared_ptr<Broadcast> &b)
+		{
+			std::lock_guard<std::mutex> lock(broadcast_mutex);
+			if(b && ended)
+				return false;
+			broadcast.swap(b);
+			return true;
+		}
+
+		void end();
 	};
 
 	void setup_rest();
+	void handle_watch(const httplib::Request &req, httplib::Response &res);
 	bool reject_by_gate(const httplib::Request &req, httplib::Response &res) const;
 	void on_ws_client(std::shared_ptr<rtc::WebSocket> ws);
 	void handle_ws_message(std::shared_ptr<rtc::WebSocket> ws, const std::string &msg);

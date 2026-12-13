@@ -48,6 +48,7 @@ set(WEBBRIDGE_SOURCES
 	src/config.cpp
 	src/chiakisource.cpp
 	src/relay.cpp
+	src/broadcast.cpp
 	src/wstransport.cpp
 	src/discoverymgr.cpp
 	src/registration.cpp
