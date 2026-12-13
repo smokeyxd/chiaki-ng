@@ -65,9 +65,11 @@ Relay::~Relay()
 		sender_thread.join();
 }
 
-void Relay::setup()
+void Relay::setup_pc()
 {
 	std::lock_guard<std::mutex> lock(pc_mutex);
+	if(closed)
+		return;
 
 	rtc::Configuration cfg;
 	size_t turn_count = 0;
@@ -188,9 +190,19 @@ void Relay::setup()
 		else if(relay_only)
 			send_offer_now();
 	});
-	pc->onGatheringStateChange([this](rtc::PeerConnection::GatheringState state) {
-		if(state == rtc::PeerConnection::GatheringState::Complete)
+	pc->onGatheringStateChange([this, relay_only](rtc::PeerConnection::GatheringState state) {
+		if(state != rtc::PeerConnection::GatheringState::Complete)
+			return;
+		if(!relay_only)
+		{
 			send_offer_now();
+			return;
+		}
+		{
+			std::lock_guard<std::mutex> lock(offer_mutex);
+			relay_silent = true;
+		}
+		offer_cv.notify_all();
 	});
 	// No `this` in here: close() cannot wait for the call that says Closed
 	// (the library makes it without its lock), so the Relay may be gone by then.
@@ -270,13 +282,39 @@ void Relay::setup()
 		});
 	}
 	pc->setLocalDescription();
+}
+
+void Relay::setup()
+{
+	setup_pc();
 
 	// Safety net: if gathering stalls (e.g. a STUN/TURN server is slow or
 	// unreachable), don't hold the offer forever — send whatever we have and
 	// let the rest trickle. TURN allocation is normally done within ~3 s.
 	offer_timer_thread = std::thread([this]() {
 		std::unique_lock<std::mutex> lock(offer_mutex);
-		offer_cv.wait_for(lock, std::chrono::seconds(6), [this] { return offer_timer_stop; });
+		auto wait = [&] { offer_cv.wait_for(lock, std::chrono::seconds(6), [this] { return offer_timer_stop || relay_silent; }); };
+		wait();
+		// Cloudflare's relay never answers on some ports of ours, and always on the
+		// others. An offer without a relay candidate is a session that cannot come
+		// about, so another port is tried, about 2 s each.
+		for(int more = 9; more && relay_silent && !offer_timer_stop; more--)
+		{
+			relay_silent = false;
+			lock.unlock();
+			CHIAKI_LOGW(bridge_log(), "webbridge: no answer from the relay, trying another port");
+			close_pc();
+			try
+			{
+				setup_pc();
+			}
+			catch(const std::exception &e)
+			{
+				CHIAKI_LOGE(bridge_log(), "webbridge: no new connection: %s", e.what());
+			}
+			lock.lock();
+			wait();
+		}
 		lock.unlock();
 		if(!offer_sent.load())
 		{
@@ -337,6 +375,15 @@ void Relay::handle_signal(const json &msg)
 }
 
 void Relay::close()
+{
+	{
+		std::lock_guard<std::mutex> lock(pc_mutex);
+		closed = true;
+	}
+	close_pc();
+}
+
+void Relay::close_pc()
 {
 	std::unique_lock<std::mutex> lock(pc_mutex);
 	const auto pc_local = pc;

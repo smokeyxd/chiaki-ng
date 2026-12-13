@@ -56,6 +56,8 @@ private:
 		uint32_t backend_ts;
 	};
 
+	void setup_pc();
+	void close_pc();
 	void sender_loop();
 	void send_job(const Job &job);
 
@@ -70,6 +72,7 @@ private:
 	std::shared_ptr<rtc::DataChannel> mic_dc;
 
 	std::mutex pc_mutex;
+	bool closed = false;
 
 	std::atomic<bool> stopping{false};
 	std::atomic<uint32_t> next_frame_id{0};
@@ -80,7 +83,8 @@ private:
 	// a timer) so it carries all candidates — crucially the TURN relay
 	// candidate, which takes a few seconds to allocate. Trickling it in late
 	// lets a restrictive-NAT browser exhaust its checklist and give up before
-	// the relay pair can form. Relay-only, the first relay candidate is enough.
+	// the relay pair can form. Relay-only, the first relay candidate is enough,
+	// and without one 10 ports are tried before an offer goes out all the same.
 	// After the offer is sent, later candidates (if any) trickle normally.
 	void send_offer_now();
 	std::mutex offer_mutex;
@@ -88,6 +92,7 @@ private:
 	std::thread offer_timer_thread;
 	std::condition_variable offer_cv;
 	bool offer_timer_stop = false;
+	bool relay_silent = false;
 
 	unsigned audio_samples_per_frame = 480;
 
