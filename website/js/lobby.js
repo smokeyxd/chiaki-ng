@@ -5,6 +5,7 @@
 import { api } from './signaling.js';
 import { SCREENS, showScreen } from './screens.js';
 import { $, BRAND_NAME, button, h, icon, mmss, toast, whileBusy } from './ui.js';
+import { drawWatch, watchRow } from './watch.js';
 
 const canPlay = typeof VideoDecoder !== 'undefined' && typeof RTCPeerConnection !== 'undefined';
 
@@ -142,11 +143,11 @@ export function drawLobby(state, on, fresh) {
   const hasLine = name === 'inUse' || name === 'turnOf';
   if (fresh || now !== shown) {
     shown = now;
-    const focused = line.contains(document.activeElement);
+    const focused = [line, watchRow].some((row) => row.contains(document.activeElement)) && document.activeElement;
     showScreen(name, { values, on });
     const under = $('page-state').querySelector('[role="status"]');
-    if (hasLine) under.after(line);
-    if (hasLine && focused) lineButton.focus();
+    if (hasLine) under.after(watchRow, line);
+    if (hasLine && focused) focused.focus();
     if (!canPlay && ['ready', 'yourTurn'].includes(name)) under.after(oldBrowser());
     if (name === 'yourTurn') document.title = `It's your turn · ${BRAND_NAME}`;
   }
@@ -156,4 +157,5 @@ export function drawLobby(state, on, fresh) {
     $('page-state').append(clock(h('p', { class: 'help mono' }), () => 'Playing for ' + mmss(secondsSince(state.startedAt))));
   }
   if (hasLine) drawLine(state);
+  drawWatch(hasLine || name === 'ready' ? state : null);
 }

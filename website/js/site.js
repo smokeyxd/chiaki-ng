@@ -8,6 +8,7 @@ import { clock, secondsSince, waitingText } from './lobby.js';
 import { playCards } from './owner.js';
 import { showPage } from './screens.js';
 import { $, button, choice, h, mmss, openDialog, setOn, statusDot, switchRow, toast, whileBusy } from './ui.js';
+import { watchingText } from './watch.js';
 
 let state = null;
 let draws = [];
@@ -26,6 +27,8 @@ function fill(node, key, make) {
 function sessionCard() {
   const open = switchRow({ text: 'Open for friends', on: state.owner.open, change: (on) => change({ open: on }) });
   const openHelp = h('p', { class: 'help', role: 'status' });
+  const watch = state.owner.watch && switchRow({ text: 'Friends can watch', on: state.owner.watch.on, change: (on) => change({ watch: on }) });
+  const watchHelp = watch && h('p', { class: 'help' });
   const who = h('p', { class: 'line' });
   const waiting = h('p', { class: 'help' });
   const stop = button('Stop session now', 'danger', () => whileBusy(stop, async () => {
@@ -46,6 +49,13 @@ function sessionCard() {
         : host.bridge !== 'ready' ? 'Getting the stream ready. Friends see the closed page until then.'
           : 'Friends can play now.';
     if (openHelp.textContent !== help) openHelp.textContent = help;
+    if (watch) {
+      const { on, hoursLeft } = owner.watch;
+      setOn(watch, on);
+      watchHelp.textContent = !on ? 'Only the person who plays sees the game.'
+        : !hoursLeft ? 'The free hours of this month are used up. Friends can watch again next month.'
+          : watchingText(state.watch.viewers) + (hoursLeft < 20 ? ` Hours left this month: ${hoursLeft}.` : '');
+    }
     fill(who, JSON.stringify([playing && playing.name, running()]), () => {
       if (!playing) return ['Nobody is playing'];
       if (!running()) return [statusDot('standby', 'Not started'), h('span', { class: 'who' }, `It's ${playing.name}'s turn`)];
@@ -57,7 +67,7 @@ function sessionCard() {
     stop.setAttribute('aria-disabled', String(!running()));
     none.hidden = running();
   });
-  return h('section', { class: 'card' }, h('h2', {}, 'Session'), open, openHelp, who, waiting, h('div', {}, stop), none);
+  return h('section', { class: 'card' }, h('h2', {}, 'Session'), open, openHelp, watch, watchHelp, who, waiting, h('div', {}, stop), none);
 }
 
 function hostCard() {

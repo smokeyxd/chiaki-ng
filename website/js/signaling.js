@@ -3,7 +3,7 @@
  * unchanged. Here a session's messages go through the website: out with POSTs, in on the page's one event stream.
  */
 
-const TAB = crypto.randomUUID(); // tells this page from another one of the same person
+export const TAB = crypto.randomUUID(); // tells this page from another one of the same person
 const SILENT_MS = 25_000; // the site says something every 10 s
 const LOG_MS = 1000;
 const BATCH = 20;
@@ -23,7 +23,7 @@ export async function api(path, body, keepalive = false) {
     throw new Error("The site doesn't answer. Check your internet.");
   });
   const data = await res.json().catch(() => null);
-  if (!res.ok) throw Object.assign(new Error((data && data.error) || 'HTTP ' + res.status), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || 'HTTP ' + res.status), { status: res.status, code: data?.code });
   return data;
 }
 

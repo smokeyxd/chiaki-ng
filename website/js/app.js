@@ -14,6 +14,7 @@ import { Session } from './session.js';
 import { chime, drawLobby, offerClock, setLine, withTimes } from './lobby.js';
 import { drawSite } from './site.js';
 import { endTurn, setTurn, startTurn } from './turn.js';
+import { drawWatch } from './watch.js';
 import { $, BRAND_NAME, SOURCE_URL, PRIVACY_NOTE, button, h, icon, loadIcons, toast } from './ui.js';
 
 const NO_PAD_MS = 12_000;
@@ -49,7 +50,8 @@ function draw(fresh = false) {
   else if (!me.allowed) fresh && showScreen('noRole', { values: { name: me.name }, on });
   else if (!state) return;
   else if (view === 'owner') drawSite(state, fresh);
-  else drawLobby(state, on, fresh);
+  else return drawLobby(state, on, fresh);
+  drawWatch(null);
 }
 
 function home() {
@@ -58,6 +60,7 @@ function home() {
   if (cutOff) {
     view = 'offline';
     showScreen('offline');
+    drawWatch(null);
     return;
   }
   view = me && me.owner && location.hash === '#owner' ? 'owner' : 'lobby';
@@ -181,6 +184,7 @@ async function play() {
   if (session || cancelPad) return;
   enterFullscreen().catch(() => {}); // first, while this still is a click; not waited for, it may never be answered
   view = 'own';
+  drawWatch(null);
   if (!await waitForPad()) {
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     if (view === 'own') home();
@@ -247,7 +251,7 @@ function waitForPad() {
 
 // What the bridge page says is about the bridge. The site and the home agent (it keeps the bridge's log) add their part.
 PRIVACY_NOTE.unshift(
-  'This site keeps a log of sign-ins, guests, direct connections, turns and refused requests for 30 days: the time, your Discord name and ID, '
+  'This site keeps a log of sign-ins, guests, direct connections, turns, watching and refused requests for 30 days: the time, your Discord name and ID, '
     + 'and your internet address in a scrambled form.',
   "While you're signed in, the owner sees your Discord name. If the owner lets you in as a guest, "
     + 'this site keeps your name and ID until your time is over or the owner removes you.',
@@ -255,6 +259,10 @@ PRIVACY_NOTE.unshift(
     + 'The picture, the sound and your button presses pass through it encrypted.',
   "If the owner sets you to a direct connection, the stream goes straight between you and the owner's computer, "
     + 'and this site keeps your name and ID until the owner turns that off.',
+  'Friends can watch a running game. Its picture and sound then also go to Cloudflare, which passes them on to whoever watches. '
+    + 'Cloudflare has to open this copy to pass it on, so it could see it. Your button presses are not in it.',
+  'If you watch, Cloudflare sees your internet address, and the others on this site only see how many are watching. '
+    + 'The log above says who watched, when and for how long.',
 );
 PRIVACY_NOTE.splice(-1, 0, 'That log is deleted after 30 days too, the next time that computer hosts.');
 loadIcons().catch(() => {});
