@@ -18,6 +18,7 @@ import { $, BRAND_NAME, SOURCE_URL, PRIVACY_NOTE, button, h, icon, loadIcons, to
 
 const NO_PAD_MS = 12_000;
 const OFFLINE_MS = 5000;
+const ASK_MS = 5000;
 
 let state = null;
 let view = '';
@@ -170,6 +171,12 @@ async function start() {
   if (!view) home();
 }
 
+setInterval(async () => {
+  if (!me || me.allowed) return;
+  await loadMe().catch(() => {});
+  if (!me || me.allowed) start();
+}, ASK_MS);
+
 async function play() {
   if (session || cancelPad) return;
   enterFullscreen().catch(() => {}); // first, while this still is a click; not waited for, it may never be answered
@@ -240,8 +247,10 @@ function waitForPad() {
 
 // What the bridge page says is about the bridge. The site and the home agent (it keeps the bridge's log) add their part.
 PRIVACY_NOTE.unshift(
-  'This site keeps a log of sign-ins, turns and refused requests for 30 days: the time, your Discord name and ID, '
+  'This site keeps a log of sign-ins, guests, turns and refused requests for 30 days: the time, your Discord name and ID, '
     + 'and your internet address in a scrambled form.',
+  "If you aren't on the list, the owner sees your Discord name while you're signed in. If the owner lets you in as a guest, "
+    + 'this site keeps your name and ID until your time is over or the owner removes you.',
   'This site and the stream go through Cloudflare, which sees your internet address. '
     + 'The picture, the sound and your button presses pass through it encrypted.',
 );

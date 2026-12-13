@@ -12,7 +12,8 @@ const canPlay = typeof VideoDecoder !== 'undefined' && typeof RTCPeerConnection 
 SCREENS.loggedOut.meta = 'We use your Discord name, ID and role in our server to know who can play.';
 SCREENS.ready.body = 'One person plays at a time. When someone is waiting, a turn lasts {minutes} minutes.';
 SCREENS.closed.body = 'The owner has closed it, or the link to the console is away for a moment.';
-SCREENS.noRole.body += ' If you were in a moment ago, Discord may not be answering: press Check again.';
+SCREENS.noRole.body = 'The owner can see your name here and let you in. Keep this page open, it goes on by itself. '
+  + 'If you just got the role, or were in a moment ago, press Check again.';
 Object.assign(SCREENS, {
   turnOf: { ...SCREENS.inUse, title: "It's {name}'s turn" },
   yourTurn: {

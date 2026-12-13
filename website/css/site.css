@@ -67,6 +67,10 @@
 .queue { display: grid; justify-items: center; gap: var(--sp-3); }
 @media (max-height: 500px) { .queue { grid-auto-flow: column; align-items: center; } }
 .hosts { display: grid; gap: var(--sp-1); }
+.guests { display: grid; gap: var(--sp-4); }
+.guests:empty { display: none; }
+.asker { display: grid; gap: var(--sp-2); }
+.guests > .line { justify-content: space-between; }
 
 .timer { font: var(--fw-medium) var(--fs-14)/1 var(--font-mono); }
 .timer.soon { color: var(--warn); }

@@ -1,5 +1,5 @@
 /**
- * site.js — the owner's page: open or closed, who plays, which machine hosts. The cards for the buttons and PS are
+ * site.js — the owner's page: open or closed, who plays, which machine hosts, who is let in. The cards for the buttons and PS are
  * the bridge page's own (owner.js).
  */
 
@@ -15,11 +15,12 @@ let draws = [];
 const change = (body) => api('api/site', body).catch((e) => toast("Couldn't change it. " + e.message, 'error'));
 const running = () => state.playing && state.playing.seconds !== null;
 
-/** Replaces the content only when it says something else, so nothing flickers and the focus stays. */
+/** Replaces the content only when it says something else, so nothing flickers and the focus stays. @returns {boolean} replaced */
 function fill(node, key, make) {
-  if (node.dataset.key === key) return;
+  if (node.dataset.key === key) return false;
   node.dataset.key = key;
   node.replaceChildren(...make());
+  return true;
 }
 
 function sessionCard() {
@@ -82,6 +83,53 @@ function hostCard() {
     pick && h('p', { class: 'help' }, 'Switching ends a running session.'));
 }
 
+const TIMES = [[24, '24 hours', 'for 24 hours'], [168, '7 days', 'for 7 days'], [null, 'Always', 'until you remove them']];
+const SETTLE_MS = 600;
+
+function guestCard() {
+  let movedAt = 0;
+  const press = ({ id }, hours, text, label, said) => h('button', {
+    type: 'button',
+    class: 'btn',
+    'aria-label': label,
+    'data-press': `${id} ${hours}`,
+    onclick: (e) => {
+      if (performance.now() - movedAt < SETTLE_MS) return;
+      whileBusy(e.currentTarget, async () => {
+        try {
+          await api('api/guests', { id, hours });
+          toast(said, 'success');
+        } catch (err) {
+          toast("Couldn't change it. " + err.message, 'error');
+        }
+      });
+    },
+  }, text);
+  const person = ({ name, username }, more) => h('p', { class: 'line' }, h('span', { class: 'who' }, name),
+    h('span', { class: 'help who' }, [username && '@' + username, more].filter(Boolean).join(' · ')));
+  const until = (at) => (at ? 'until ' + new Date(at).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'always');
+  const askers = h('div', { class: 'guests' });
+  const guests = h('div', { class: 'guests' });
+  const card = h('section', { class: 'card', tabindex: '-1' }, h('h2', {}, 'Guests'),
+    h('p', { class: 'help' }, 'Let people in without the role. Ask them to sign in, then they show up here. Check the @name: anyone can pretend to be your friend.'),
+    askers, guests);
+  draws.push(() => {
+    const focused = card.contains(document.activeElement) && document.activeElement.dataset.press;
+    const movedHere = fill(askers, JSON.stringify(state.owner.askers), () => state.owner.askers.map((p) => h('div', { class: 'asker' },
+      person(p, 'let in for:'),
+      h('div', { class: 'line' }, ...TIMES.map(([hours, text, long]) =>
+        press(p, hours, text, `Let ${p.name} in: ${text}`, `${p.name} can play ${long}.`))))));
+    const movedThere = fill(guests, JSON.stringify(state.owner.guests), () => state.owner.guests.map((p) => h('div', { class: 'line' },
+      person(p, until(p.until)),
+      press(p, 0, 'Remove', 'Remove ' + p.name, `${p.name} is no longer a guest.`))));
+    if (movedHere || movedThere) movedAt = performance.now();
+    if (focused && !card.contains(document.activeElement)) {
+      (card.querySelector(`[data-press="${focused}"]`) || card).focus({ preventScroll: true });
+    }
+  });
+  return card;
+}
+
 function confirmSwitch(id) {
   const cancel = button('Cancel', 'ghost', () => dialog.busy || dialog.close());
   const go = button('Switch and end session', 'danger', () => whileBusy(go, async () => {
@@ -101,7 +149,7 @@ export function drawSite(now, fresh) {
   if (fresh) {
     draws = [];
     $('owner-content').replaceChildren(h('div', { class: 'columns' },
-      h('div', { class: 'column' }, sessionCard(), hostCard()),
+      h('div', { class: 'column' }, sessionCard(), guestCard(), hostCard()),
       h('div', { class: 'column' }, ...playCards())));
   }
   for (const draw of draws) draw();
