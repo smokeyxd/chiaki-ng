@@ -66,7 +66,7 @@
 .state > .banner { width: min(420px, 100%); text-align: left; }
 .queue { display: grid; justify-items: center; gap: var(--sp-3); }
 @media (max-height: 500px) { .queue { grid-auto-flow: column; align-items: center; } }
-.hosts { display: grid; gap: var(--sp-1); }
+.hosts, .direct { display: grid; gap: var(--sp-1); }
 .guests { display: grid; gap: var(--sp-4); }
 .guests:empty { display: none; }
 .asker { display: grid; gap: var(--sp-2); }

@@ -40,8 +40,8 @@ void relay_init(bool verbose)
 	rtc::SetSctpSettings(sctp);
 }
 
-Relay::Relay(Callbacks cbs_, std::vector<IceServerEntry> ice_servers_)
-	: cbs(std::move(cbs_)), ice_servers(std::move(ice_servers_))
+Relay::Relay(Callbacks cbs_, std::vector<IceServerEntry> ice_servers_, bool direct_)
+	: cbs(std::move(cbs_)), ice_servers(std::move(ice_servers_)), direct(direct_)
 {
 	sender_thread = std::thread([this] { sender_loop(); });
 }
@@ -158,7 +158,7 @@ void Relay::setup_pc()
 	// iceTransportPolicy:relay), so the player never sees this machine's
 	// address; also the path that survives UDP-hostile networks on both ends.
 	// BridgeServer::start() has checked that the library keeps to it.
-	const bool relay_only = env_flag_on("CHIAKI_FORCE_RELAY");
+	const bool relay_only = env_flag_on("CHIAKI_FORCE_RELAY") && !direct;
 	if(relay_only)
 	{
 		cfg.iceTransportPolicy = rtc::TransportPolicy::Relay;

@@ -9,6 +9,23 @@
  *   "input": negotiated, id 2, reliable ordered           (JSON text)
  */
 
+function selectedPair(stats) {
+  let pair = null;
+  stats.forEach((s) => {
+    if (s.type === 'transport' && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId);
+  });
+  if (!pair) {
+    stats.forEach((s) => {
+      if (s.type === 'candidate-pair' && (s.selected || s.nominated) && s.state === 'succeeded') pair = s;
+    });
+  }
+  return pair && {
+    ping: pair.currentRoundTripTime,
+    local: stats.get(pair.localCandidateId)?.candidateType,
+    remote: stats.get(pair.remoteCandidateId)?.candidateType,
+  };
+}
+
 export class RtcSession {
   /**
    * @param {import('./signaling.js').Signaling} signaling
@@ -106,21 +123,8 @@ export class RtcSession {
   /** Telemetry: which candidate pair won (host = direct, relay = TURN). */
   async _logSelectedPair() {
     try {
-      const stats = await this.pc.getStats();
-      let pair = null;
-      stats.forEach((s) => {
-        if (s.type === 'transport' && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId);
-      });
-      if (!pair) {
-        stats.forEach((s) => {
-          if (s.type === 'candidate-pair' && (s.selected || s.nominated) && s.state === 'succeeded') pair = s;
-        });
-      }
-      if (!pair) return;
-      const local = stats.get(pair.localCandidateId);
-      const remote = stats.get(pair.remoteCandidateId);
-      this.signaling.log('[rtc] selected pair: local=' + (local && local.candidateType) +
-        ' remote=' + (remote && remote.candidateType));
+      const way = selectedPair(await this.pc.getStats());
+      if (way) this.signaling.log('[rtc] selected pair: local=' + way.local + ' remote=' + way.remote);
     } catch { /* stats unavailable */ }
   }
 
@@ -206,9 +210,10 @@ export class RtcSession {
     }
   }
 
-  /** Bytes received on the video DC so far (for the stats box). */
-  async getVideoBytesReceived() {
+  /** For the stats box: bytes received on the video DC so far, and how far away the bridge is. */
+  async getNumbers() {
     let bytes = 0;
+    let ping = '';
     try {
       const stats = await this.pc.getStats();
       stats.forEach((s) => {
@@ -216,10 +221,14 @@ export class RtcSession {
           bytes = s.bytesReceived || 0;
         }
       });
+      const way = selectedPair(stats);
+      if (way && way.ping !== undefined) {
+        ping = Math.round(way.ping * 1000) + ' ms, ' + (way.local === 'relay' || way.remote === 'relay' ? 'relay' : 'direct');
+      }
     } catch (e) {
       /* stats unavailable */
     }
-    return bytes;
+    return { bytes, ping };
   }
 
   close() {

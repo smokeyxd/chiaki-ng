@@ -27,7 +27,9 @@ public:
 	// ice_servers: optional STUN/TURN entries (e.g. Cloudflare TURN creds
 	// minted per session); only stun: and turn:...?transport=udp URLs are
 	// used (libjuice has no TURN over TCP/TLS). Empty = default STUN.
-	Relay(Callbacks cbs, std::vector<IceServerEntry> ice_servers = {});
+	// direct: this player may reach this machine without the relay, and then
+	// learns its address, even with CHIAKI_FORCE_RELAY=1.
+	Relay(Callbacks cbs, std::vector<IceServerEntry> ice_servers = {}, bool direct = false);
 	~Relay() override;
 
 	// Creates the PeerConnection; the SDP offer is emitted via signal_out.
@@ -63,6 +65,7 @@ private:
 
 	Callbacks cbs;
 	std::vector<IceServerEntry> ice_servers;
+	const bool direct;
 
 	std::shared_ptr<rtc::PeerConnection> pc;
 	std::shared_ptr<rtc::Track> audio_track;

@@ -303,13 +303,13 @@ export class Session {
 
   async _measureRate() {
     if (!this.rtc) return;
-    const bytes = await this.rtc.getVideoBytesReceived();
+    const { bytes, ping } = await this.rtc.getNumbers();
     const now = performance.now();
     // The count starts again at 0 when the WebSocket takes over.
     const mbps = (Math.max(0, bytes - this._rate.bytes) * 8) / (now - this._rate.at) / 1000;
     // A console that hangs says nothing, and the link to the bridge stays up. 0: this browser does not count them.
     const silent = this.played && bytes && bytes === this._rate.bytes ? this._rate.silent + 1 : 0;
-    this._rate = { bytes, at: now, mbps, silent };
+    this._rate = { bytes, at: now, mbps, silent, ping };
     if (silent === SILENT_S) this.end('Connection to bridge lost');
   }
 
@@ -319,6 +319,7 @@ export class Session {
     $('stats').textContent = [
       `fps      ${s.fps.toFixed(1)}`,
       `bitrate  ${this._rate.mbps.toFixed(1)} Mbps`,
+      `ping     ${this._rate.ping || '-'}`,
       `decodeQ  ${s.decodeQueue}  renderQ ${s.renderQueue}`,
       `holdback ${s.holdbackMs} ms`,
       `frames   ${s.rendered} drawn / ${s.dropped} dropped`,

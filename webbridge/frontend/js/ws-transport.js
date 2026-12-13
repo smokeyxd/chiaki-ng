@@ -71,8 +71,8 @@ export class WsSession {
     this._audio.resume();
   }
 
-  async getVideoBytesReceived() {
-    return this._videoBytes;
+  async getNumbers() {
+    return { bytes: this._videoBytes, ping: '' };
   }
 
   close() {

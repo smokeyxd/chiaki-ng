@@ -952,7 +952,7 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 		if(!ice_servers.empty())
 			ws_send_json(ws, {{"type", "iceServers"}, {"iceServers", ice_servers}});
 		s->transport = std::make_shared<Relay>(make_transport_callbacks(ws, weak_stream, true),
-				ice_entries_from_json(ice_servers));
+				ice_entries_from_json(ice_servers), msg.value("direct", false));
 	}
 	else
 	{

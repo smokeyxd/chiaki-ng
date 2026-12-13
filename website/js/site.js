@@ -130,6 +130,65 @@ function guestCard() {
   return card;
 }
 
+async function setDirect({ id, name, you }, on) {
+  try {
+    await api('api/direct', { id, on });
+    toast(`${you ? 'You' : name}: ${on ? 'direct' : 'through the relay'} from the next game on.`, 'success');
+  } catch (e) {
+    toast("Couldn't change it. " + e.message, 'error');
+  }
+}
+
+function confirmDirect(person, onClose) {
+  const cancel = button('Cancel', 'ghost', () => dialog.busy || dialog.close());
+  const allow = button('Allow direct', 'risky', () => whileBusy(allow, async () => {
+    dialog.busy = true;
+    await setDirect(person, true);
+    dialog.close();
+  }), 'shield-alert');
+  const dialog = openDialog({
+    title: `Let ${person.name} connect directly?`,
+    content: [
+      h('p', {}, "They will be able to see your home's internet address, and you can't take that back. Whoever has it can tell roughly where you live, and can knock your internet offline."),
+      h('div', { class: 'dialog-actions' }, cancel, allow),
+    ],
+    first: cancel,
+    onClose,
+  });
+}
+
+function directCard() {
+  let movedAt = 0;
+  const rows = h('div', { class: 'direct', role: 'group', 'aria-label': 'Direct connection' });
+  const card = h('section', { class: 'card', tabindex: '-1' }, h('h2', {}, 'Direct connection'),
+    h('p', { class: 'help' }, "Past the relay there is a little less delay, but that person can see your home's internet address. Only for people you really trust. It counts from their next game."),
+    rows);
+  const focusRow = (id) => (rows.querySelector(`[data-id="${id}"]`) || card).focus({ preventScroll: true });
+  draws.push(() => {
+    const { people } = state.owner;
+    const focused = rows.contains(document.activeElement) && document.activeElement.dataset.id;
+    const moved = fill(rows, JSON.stringify(people.map(({ id, name, username }) => [id, name, username])), () => people.map((p) => {
+      const row = switchRow({
+        text: p.you ? 'You' : p.name,
+        risky: true,
+        change: (on) => {
+          if (performance.now() - movedAt < SETTLE_MS) return null;
+          return on && !p.you ? confirmDirect(p, () => focusRow(p.id)) : setDirect(p, on);
+        },
+      });
+      row.dataset.id = p.id;
+      const label = row.querySelector('.label');
+      label.classList.add('who');
+      if (!p.you && p.username) label.append(h('span', { class: 'sub' }, '@' + p.username));
+      return row;
+    }));
+    people.forEach((p, i) => setOn(rows.children[i], p.direct));
+    if (moved) movedAt = performance.now();
+    if (moved && focused) focusRow(focused);
+  });
+  return card;
+}
+
 function confirmSwitch(id) {
   const cancel = button('Cancel', 'ghost', () => dialog.busy || dialog.close());
   const go = button('Switch and end session', 'danger', () => whileBusy(go, async () => {
@@ -149,7 +208,7 @@ export function drawSite(now, fresh) {
   if (fresh) {
     draws = [];
     $('owner-content').replaceChildren(h('div', { class: 'columns' },
-      h('div', { class: 'column' }, sessionCard(), guestCard(), hostCard()),
+      h('div', { class: 'column' }, sessionCard(), guestCard(), directCard(), hostCard()),
       h('div', { class: 'column' }, ...playCards())));
   }
   for (const draw of draws) draw();

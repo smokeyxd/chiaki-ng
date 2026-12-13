@@ -40,7 +40,9 @@ Client connects, then:
    `"codec": "h264"|"hevc"`, `"bitrate": number (kbps, 0 = preset)`,
    `"transport": "webrtc"|"ws"` (default webrtc),
    `"iceServers": [RTCIceServer...]` (from a gateway that holds the TURN key:
-   credentials made for this session, used instead of the bridge's own)
+   credentials made for this session, used instead of the bridge's own),
+   `"direct": true` (this player may go past the relay although
+   `CHIAKI_FORCE_RELAY=1`, and then learns this machine's address)
 2. bridge → `{ "type": "iceServers", "iceServers": [RTCIceServer...] }`
    (webrtc only, only when there are any: those from `start`, else short-lived
    credentials minted from Cloudflare TURN via
