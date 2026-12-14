@@ -111,6 +111,9 @@ function qualityCard() {
   const resolution = choice({
     label: 'Resolution', options: ['360p', '540p', '720p', '1080p'].map((r) => [r, r]), value: '', pick: (v) => set({ resolution: v }),
   });
+  const codec = choice({ label: 'Codec', options: [['h264', 'H.264'], ['hevc', 'H.265']], value: '', pick: (v) => set({ codec: v }) });
+  const codecHelp = h('p', { class: 'help' },
+    "H.265 usually looks better at the same bitrate, but nobody can watch then. Browsers that can't show it get H.264.");
   const bitrate = choice({
     label: 'Bitrate (Mbit/s)',
     options: [...BITRATES.map((n) => [n, n]), ['custom', 'Custom']],
@@ -147,7 +150,7 @@ function qualityCard() {
   const help = h('p', { class: 'help' });
   const draw = () => {
     const { id, quality } = state.owner.hosts.find((x) => x.id === state.owner.active);
-    for (const node of [fps, resolution, bitrate]) node.hidden = !quality;
+    for (const node of [fps, resolution, codec, codecHelp, bitrate]) node.hidden = !quality;
     const mbit = quality ? String(quality.bitrate / 1000) : '';
     const custom = !!quality && (typing === id || !BITRATES.includes(mbit));
     field.hidden = !custom;
@@ -160,6 +163,7 @@ function qualityCard() {
     if (quality) {
       fps.set(String(quality.fps));
       resolution.set(quality.resolution);
+      codec.set(quality.codec);
       bitrate.set(custom ? 'custom' : mbit);
     }
     help.textContent = !quality ? `Start Host Couch on the ${id} once, then you can change it here.`
@@ -167,7 +171,7 @@ function qualityCard() {
         + (custom ? ' Above 15 the hours for watching run out faster.' : '');
   };
   draws.push(draw);
-  return h('section', { class: 'card' }, h('h2', {}, 'Stream quality'), fps, resolution, bitrate, field, error, help);
+  return h('section', { class: 'card' }, h('h2', {}, 'Stream quality'), fps, resolution, codec, codecHelp, bitrate, field, error, help);
 }
 
 const TIMES = [[24, '24 hours', 'for 24 hours'], [168, '7 days', 'for 7 days'], [null, 'Always', 'until you remove them']];

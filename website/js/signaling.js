@@ -36,6 +36,10 @@ export async function loadMe() {
   }
 }
 
+let hevc = false;
+globalThis.VideoDecoder?.isConfigSupported({ codec: 'hev1.1.6.L153.B0', codedWidth: 1920, codedHeight: 1080 })
+  .then((answer) => { hevc = answer.supported; }, () => {});
+
 /** The bridge page asks "is this the owner?" with it. There is no token here: the site knows who is signed in. */
 export const getToken = () => (me && me.owner ? 'owner' : '');
 export const setToken = () => {};
@@ -90,7 +94,7 @@ export class Signaling {
     running = this;
     let reason = '';
     try {
-      await api('api/play', { tab: TAB, play: this.id });
+      await api('api/play', { tab: TAB, play: this.id, hevc });
       this.on = true;
     } catch (e) {
       this.on = !(e.status < 500); // without a clear no it may have begun all the same
