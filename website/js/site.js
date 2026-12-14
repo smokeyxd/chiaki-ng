@@ -1,13 +1,13 @@
 /**
- * site.js — the owner's page: open or closed, who plays, which machine hosts, who is let in. The cards for the buttons and PS are
- * the bridge page's own (owner.js).
+ * site.js — the owner's page: open or closed, who plays, which machine hosts and in what quality, who is let in. The cards for the
+ * buttons and PS are the bridge page's own (owner.js).
  */
 
 import { api } from './signaling.js';
 import { clock, secondsSince, waitingText } from './lobby.js';
 import { playCards } from './owner.js';
 import { showPage } from './screens.js';
-import { $, button, choice, h, mmss, openDialog, setOn, statusDot, switchRow, toast, whileBusy } from './ui.js';
+import { $, button, choice, h, icon, mmss, openDialog, setOn, statusDot, switchRow, toast, whileBusy } from './ui.js';
 import { watchingText } from './watch.js';
 
 let state = null;
@@ -91,6 +91,83 @@ function hostCard() {
   });
   return h('section', { class: 'card' }, h('h2', {}, 'Stream host'), pick, lines,
     pick && h('p', { class: 'help' }, 'Switching ends a running session.'));
+}
+
+const BITRATES = ['5', '8', '10', '15'];
+
+function qualityCard() {
+  let typing = '';
+  let shown = '';
+  const set = async (one) => {
+    try {
+      await api('api/quality', { host: state.owner.active, ...one });
+      toast('Saved. It counts from the next game.', 'success');
+    } catch (e) {
+      toast("Couldn't change it. " + e.message, 'error');
+    }
+    return false;
+  };
+  const fps = choice({ label: 'Frame rate', options: [['30', '30'], ['60', '60']], value: '', pick: (v) => set({ fps: Number(v) }) });
+  const resolution = choice({
+    label: 'Resolution', options: ['360p', '540p', '720p', '1080p'].map((r) => [r, r]), value: '', pick: (v) => set({ resolution: v }),
+  });
+  const bitrate = choice({
+    label: 'Bitrate (Mbit/s)',
+    options: [...BITRATES.map((n) => [n, n]), ['custom', 'Custom']],
+    value: '',
+    pick: (v) => {
+      typing = v === 'custom' ? state.owner.active : '';
+      if (!typing) return set({ bitrate: v * 1000 });
+      shown = '';
+      draw();
+      input.select();
+      return false;
+    },
+  });
+  const error = h('p', { class: 'error', role: 'alert', id: 'bitrate-error' });
+  const refuse = (wrong) => {
+    input.setAttribute('aria-invalid', String(wrong));
+    error.hidden = !wrong;
+    error.replaceChildren(...(wrong ? [icon('warning', 16), 'Type a number from 2 to 30.'] : []));
+  };
+  const input = h('input', {
+    type: 'text',
+    inputmode: 'decimal',
+    autocomplete: 'off',
+    class: 'mono',
+    'aria-describedby': 'bitrate-error',
+    onchange: () => {
+      const mbit = Number(input.value.replace(',', '.'));
+      const good = mbit >= 2 && mbit <= 30;
+      refuse(!good);
+      if (good) set({ bitrate: Math.round(mbit * 1000) });
+    },
+  });
+  const field = h('label', { class: 'field' }, h('span', { class: 'label' }, 'Your own, from 2 to 30'), input);
+  const help = h('p', { class: 'help' });
+  const draw = () => {
+    const { id, quality } = state.owner.hosts.find((x) => x.id === state.owner.active);
+    for (const node of [fps, resolution, bitrate]) node.hidden = !quality;
+    const mbit = quality ? String(quality.bitrate / 1000) : '';
+    const custom = !!quality && (typing === id || !BITRATES.includes(mbit));
+    field.hidden = !custom;
+    if (shown !== id + mbit) { // not every time: somebody may be typing
+      shown = id + mbit;
+      input.value = mbit;
+      refuse(false);
+    }
+    if (!custom) error.hidden = true;
+    if (quality) {
+      fps.set(String(quality.fps));
+      resolution.set(quality.resolution);
+      bitrate.set(custom ? 'custom' : mbit);
+    }
+    help.textContent = !quality ? `Start Host Couch on the ${id} once, then you can change it here.`
+      : `For the ${id}, from the next game on. If the picture freezes for somebody, take a lower bitrate.`
+        + (custom ? ' Above 15 the hours for watching run out faster.' : '');
+  };
+  draws.push(draw);
+  return h('section', { class: 'card' }, h('h2', {}, 'Stream quality'), fps, resolution, bitrate, field, error, help);
 }
 
 const TIMES = [[24, '24 hours', 'for 24 hours'], [168, '7 days', 'for 7 days'], [null, 'Always', 'until you remove them']];
@@ -218,7 +295,7 @@ export function drawSite(now, fresh) {
   if (fresh) {
     draws = [];
     $('owner-content').replaceChildren(h('div', { class: 'columns' },
-      h('div', { class: 'column' }, sessionCard(), guestCard(), directCard(), hostCard()),
+      h('div', { class: 'column' }, sessionCard(), guestCard(), directCard(), hostCard(), qualityCard()),
       h('div', { class: 'column' }, ...playCards())));
   }
   for (const draw of draws) draw();
