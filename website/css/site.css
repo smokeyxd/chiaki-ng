@@ -31,13 +31,16 @@
 @media (hover: hover) { .user summary:hover { background: var(--surface-2); } }
 .avatar {
   display: grid;
+  flex: none;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
+  overflow: hidden;
   border-radius: 50%;
   background: var(--accent-tint);
   font-size: var(--fs-13);
 }
+.avatar img { display: block; width: 100%; height: 100%; }
 .user .name { max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user .pop {
   position: absolute;
@@ -63,18 +66,24 @@
 }
 
 .state h1, .who { overflow-wrap: anywhere; }
+.state > .avatar { width: 64px; height: 64px; font-size: var(--fs-20); }
 .state > .banner { width: min(420px, 100%); text-align: left; }
 .queue { display: grid; justify-items: center; gap: var(--sp-3); }
 @media (min-height: 501px) { .queue + .queue { margin-top: var(--sp-2); } }
 @media (max-height: 500px) {
   .queue { grid-auto-flow: column; align-items: center; }
-  .state:has(.queue) > .icon { display: none; }
+  .state:has(.queue) > :is(.icon, .avatar) { display: none; }
 }
 .hosts, .direct { display: grid; gap: var(--sp-1); }
+.pairs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: var(--sp-4); }
+.pairs > div { display: grid; gap: var(--sp-2); align-content: start; min-width: 0; }
+.person { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }
+.person > :last-child { display: grid; min-width: 0; }
 .guests { display: grid; gap: var(--sp-4); }
 .guests:empty { display: none; }
 .asker { display: grid; gap: var(--sp-2); }
-.guests > .line { justify-content: space-between; }
+.guests > .line { flex-wrap: nowrap; justify-content: space-between; }
+.guests > .line > .btn { flex: none; }
 
 #watch { display: grid; gap: var(--sp-3); width: min(100%, max(448px, (100dvh - 504px) * 16 / 9)); margin: 0 auto var(--sp-4); }
 #watch .frame {
@@ -94,7 +103,7 @@
 #watch .frame:has(video:not([hidden])) { display: block; padding: 0; }
 #watch video { display: block; width: 100%; height: 100%; }
 #watch .line { justify-content: space-between; }
-#watch:not([hidden]) + .state > .icon { display: none; }
+#watch:not([hidden]) + .state > :is(.icon, .avatar) { display: none; }
 
 .timer { font: var(--fw-medium) var(--fs-14)/1 var(--font-mono); }
 .timer.soon { color: var(--warn); }

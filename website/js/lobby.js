@@ -10,7 +10,7 @@ import { drawWatch, watchRow } from './watch.js';
 const canPlay = typeof VideoDecoder !== 'undefined' && typeof RTCPeerConnection !== 'undefined';
 
 // The bridge page wrote these for a site without a line.
-SCREENS.loggedOut.meta = 'We use your Discord name, ID and role in our server to know who can play.';
+SCREENS.loggedOut.meta = "We use your Discord name and picture to show who's playing, and your ID and role in our server to know who can play.";
 SCREENS.ready.body = 'One person plays at a time. When someone is waiting, a turn lasts {minutes} minutes.';
 SCREENS.closed.body = 'The owner has closed it, or the link to the console is away for a moment.';
 SCREENS.noRole.body = 'The owner can see your name here and let you in. Keep this page open, it goes on by itself. '
@@ -45,6 +45,12 @@ Object.assign(SCREENS, {
 if (!canPlay) {
   SCREENS.ready.actions = [];
   SCREENS.yourTurn.actions.shift();
+}
+
+export function avatar({ name, avatar: picture }) {
+  const node = h('span', { class: 'avatar', 'aria-hidden': 'true' }, [...name][0].toUpperCase());
+  const img = picture && h('img', { src: 'api/avatar?of=' + picture, alt: '', onload: () => node.replaceChildren(img) });
+  return node;
 }
 
 const clocks = new Map();
@@ -122,7 +128,7 @@ function pageFor({ open, minutes, playing, mine }) {
   if (mine && mine.play && !mine.here) return ['elsewhere'];
   if (mine && !mine.play) return ['yourTurn'];
   if (mine || !playing) return ['ready', { minutes }];
-  return [playing.seconds === null ? 'turnOf' : 'inUse', { name: playing.name }];
+  return [playing.seconds === null ? 'turnOf' : 'inUse', { name: playing.name, avatar: playing.avatar }];
 }
 
 const oldBrowser = () => {
@@ -146,7 +152,10 @@ export function drawLobby(state, on, fresh) {
     const focused = [line, watchRow].some((row) => row.contains(document.activeElement)) && document.activeElement;
     showScreen(name, { values, on });
     const under = $('page-state').querySelector('[role="status"]');
-    if (hasLine) under.after(watchRow, line);
+    if (hasLine) {
+      $('page-state').querySelector(':scope > .icon').replaceWith(avatar(values));
+      under.after(watchRow, line);
+    }
     if (hasLine && focused) focused.focus();
     if (!canPlay && ['ready', 'yourTurn'].includes(name)) under.after(oldBrowser());
     if (name === 'yourTurn') document.title = `It's your turn · ${BRAND_NAME}`;

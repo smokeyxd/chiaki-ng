@@ -4,7 +4,7 @@
  */
 
 import { api } from './signaling.js';
-import { clock, secondsSince, waitingText } from './lobby.js';
+import { avatar, clock, secondsSince, waitingText } from './lobby.js';
 import { playCards } from './owner.js';
 import { showPage } from './screens.js';
 import { $, button, choice, h, icon, mmss, openDialog, setOn, statusDot, switchRow, toast, whileBusy } from './ui.js';
@@ -23,6 +23,9 @@ function fill(node, key, make) {
   node.replaceChildren(...make());
   return true;
 }
+
+const person = (who, text, small) => h('span', { class: 'person' }, avatar(who),
+  h('span', {}, h('span', { class: 'who' }, text), small && h('span', { class: 'help who' }, small)));
 
 function sessionCard() {
   const open = switchRow({ text: 'Open for friends', on: state.owner.open, change: (on) => change({ open: on }) });
@@ -56,10 +59,10 @@ function sessionCard() {
         : !hoursLeft ? 'The free hours of this month are used up. Friends can watch again next month.'
           : watchingText(state.watch.viewers) + (hoursLeft < 20 ? ` Hours left this month: ${hoursLeft}.` : '');
     }
-    fill(who, JSON.stringify([playing && playing.name, running()]), () => {
+    fill(who, JSON.stringify([playing && [playing.name, playing.avatar], running()]), () => {
       if (!playing) return ['Nobody is playing'];
-      if (!running()) return [statusDot('standby', 'Not started'), h('span', { class: 'who' }, `It's ${playing.name}'s turn`)];
-      return [statusDot('inuse', 'In use'), h('span', { class: 'who' }, playing.name),
+      if (!running()) return [statusDot('standby', 'Not started'), person(playing, `It's ${playing.name}'s turn`)];
+      return [statusDot('inuse', 'In use'), person(playing, playing.name),
         clock(h('span', { class: 'mono' }), () => mmss(secondsSince(state.startedAt)))];
     });
     waiting.hidden = !people;
@@ -94,6 +97,7 @@ function hostCard() {
 }
 
 const BITRATES = ['5', '8', '10', '15'];
+const CODECS = { h264: 'H.264', hevc: 'H.265' };
 
 function qualityCard() {
   let typing = '';
@@ -101,7 +105,6 @@ function qualityCard() {
   const set = async (one) => {
     try {
       await api('api/quality', { host: state.owner.active, ...one });
-      toast('Saved. It counts from the next game.', 'success');
     } catch (e) {
       toast("Couldn't change it. " + e.message, 'error');
     }
@@ -111,7 +114,7 @@ function qualityCard() {
   const resolution = choice({
     label: 'Resolution', options: ['360p', '540p', '720p', '1080p'].map((r) => [r, r]), value: '', pick: (v) => set({ resolution: v }),
   });
-  const codec = choice({ label: 'Codec', options: [['h264', 'H.264'], ['hevc', 'H.265']], value: '', pick: (v) => set({ codec: v }) });
+  const codec = choice({ label: 'Codec', options: Object.entries(CODECS), value: '', pick: (v) => set({ codec: v }) });
   const codecHelp = h('p', { class: 'help' },
     "H.265 usually looks better at the same bitrate, but nobody can watch then. Browsers that can't show it get H.264.");
   const bitrate = choice({
@@ -147,10 +150,13 @@ function qualityCard() {
     },
   });
   const field = h('label', { class: 'field' }, h('span', { class: 'label' }, 'Your own, from 2 to 30'), input);
-  const help = h('p', { class: 'help' });
+  const bitrateHelp = h('p', { class: 'help' });
+  const settings = h('div', { class: 'pairs' }, fps, resolution,
+    h('div', {}, codec, codecHelp), h('div', {}, bitrate, field, error, bitrateHelp));
+  const saved = h('p', { class: 'help', role: 'status' });
   const draw = () => {
     const { id, quality } = state.owner.hosts.find((x) => x.id === state.owner.active);
-    for (const node of [fps, resolution, codec, codecHelp, bitrate]) node.hidden = !quality;
+    settings.hidden = !quality;
     const mbit = quality ? String(quality.bitrate / 1000) : '';
     const custom = !!quality && (typing === id || !BITRATES.includes(mbit));
     field.hidden = !custom;
@@ -166,12 +172,14 @@ function qualityCard() {
       codec.set(quality.codec);
       bitrate.set(custom ? 'custom' : mbit);
     }
-    help.textContent = !quality ? `Start Host Couch on the ${id} once, then you can change it here.`
-      : `For the ${id}, from the next game on. If the picture freezes for somebody, take a lower bitrate.`
-        + (custom ? ' Above 15 the hours for watching run out faster.' : '');
+    bitrateHelp.textContent = 'If the picture freezes for somebody, take a lower bitrate.'
+      + (custom ? ' Above 15 the hours for watching run out faster.' : '');
+    const text = !quality ? `Start Host Couch on the ${id} once, then you can change it here.`
+      : `Saved for the next game on the ${id}: ${quality.resolution}, ${quality.fps} fps, ${CODECS[quality.codec]}, ${mbit} Mbit/s.`;
+    fill(saved, text, () => [text]);
   };
   draws.push(draw);
-  return h('section', { class: 'card' }, h('h2', {}, 'Stream quality'), fps, resolution, codec, codecHelp, bitrate, field, error, help);
+  return h('section', { class: 'card' }, h('h2', {}, 'Stream quality'), saved, settings);
 }
 
 const TIMES = [[24, '24 hours', 'for 24 hours'], [168, '7 days', 'for 7 days'], [null, 'Always', 'until you remove them']];
@@ -196,8 +204,7 @@ function guestCard() {
       });
     },
   }, text);
-  const person = ({ name, username }, more) => h('p', { class: 'line' }, h('span', { class: 'who' }, name),
-    h('span', { class: 'help who' }, [username && '@' + username, more].filter(Boolean).join(' · ')));
+  const guest = (p, more) => person(p, p.name, [p.username && '@' + p.username, more].filter(Boolean).join(' · '));
   const until = (at) => (at ? 'until ' + new Date(at).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'always');
   const askers = h('div', { class: 'guests' });
   const guests = h('div', { class: 'guests' });
@@ -207,11 +214,11 @@ function guestCard() {
   draws.push(() => {
     const focused = card.contains(document.activeElement) && document.activeElement.dataset.press;
     const movedHere = fill(askers, JSON.stringify(state.owner.askers), () => state.owner.askers.map((p) => h('div', { class: 'asker' },
-      person(p, 'let in for:'),
+      guest(p, 'let in for:'),
       h('div', { class: 'line' }, ...TIMES.map(([hours, text, long]) =>
         press(p, hours, text, `Let ${p.name} in: ${text}`, `${p.name} can play ${long}.`))))));
     const movedThere = fill(guests, JSON.stringify(state.owner.guests), () => state.owner.guests.map((p) => h('div', { class: 'line' },
-      person(p, until(p.until)),
+      guest(p, until(p.until)),
       press(p, 0, 'Remove', 'Remove ' + p.name, `${p.name} is no longer a guest.`))));
     if (movedHere || movedThere) movedAt = performance.now();
     if (focused && !card.contains(document.activeElement)) {
@@ -258,7 +265,7 @@ function directCard() {
   draws.push(() => {
     const { people } = state.owner;
     const focused = rows.contains(document.activeElement) && document.activeElement.dataset.id;
-    const moved = fill(rows, JSON.stringify(people.map(({ id, name, username }) => [id, name, username])), () => people.map((p) => {
+    const moved = fill(rows, JSON.stringify(people.map(({ id, name, username, avatar: picture }) => [id, name, username, picture])), () => people.map((p) => {
       const row = switchRow({
         text: p.you ? 'You' : p.name,
         risky: true,
@@ -268,6 +275,7 @@ function directCard() {
         },
       });
       row.dataset.id = p.id;
+      row.prepend(avatar(p));
       const label = row.querySelector('.label');
       label.classList.add('who');
       if (!p.you && p.username) label.append(h('span', { class: 'sub' }, '@' + p.username));
@@ -299,8 +307,8 @@ export function drawSite(now, fresh) {
   if (fresh) {
     draws = [];
     $('owner-content').replaceChildren(h('div', { class: 'columns' },
-      h('div', { class: 'column' }, sessionCard(), guestCard(), directCard(), hostCard(), qualityCard()),
-      h('div', { class: 'column' }, ...playCards())));
+      h('div', { class: 'column' }, sessionCard(), guestCard(), directCard(), hostCard()),
+      h('div', { class: 'column' }, ...playCards(), qualityCard())));
   }
   for (const draw of draws) draw();
   if (fresh) showPage('owner', 'Owner');

@@ -11,7 +11,7 @@ import { enterFullscreen } from './menu.js';
 import { startOwner } from './owner.js';
 import { screenFor, showScreen } from './screens.js';
 import { Session } from './session.js';
-import { chime, drawLobby, offerClock, setLine, withTimes } from './lobby.js';
+import { avatar, chime, drawLobby, offerClock, setLine, withTimes } from './lobby.js';
 import { drawSite } from './site.js';
 import { endTurn, setTurn, startTurn } from './turn.js';
 import { drawWatch } from './watch.js';
@@ -81,7 +81,7 @@ function header() {
     me.owner && h('a', { href: '#owner' }, 'Owner'));
   const user = h('details', { class: 'user' },
     h('summary', { 'aria-label': 'Account: ' + me.name },
-      h('span', { class: 'avatar', 'aria-hidden': 'true' }, [...me.name][0].toUpperCase()),
+      avatar(me),
       h('span', { class: 'name' }, me.name), icon('chevron-down', 16)),
     h('div', { class: 'pop' }, button('Sign out', 'ghost', signOut, 'log-out')));
   document.querySelector('.topbar .brand').after(nav);
@@ -253,8 +253,8 @@ function waitForPad() {
 PRIVACY_NOTE.unshift(
   'This site keeps a log of sign-ins, guests, direct connections, turns, watching and refused requests for 30 days: the time, your Discord name and ID, '
     + 'and your internet address in a scrambled form.',
-  "While you're signed in, the owner sees your Discord name. If the owner lets you in as a guest, "
-    + 'this site keeps your name and ID until your time is over or the owner removes you.',
+  "While you're signed in, the owner sees your Discord name and picture. While it's your turn, the others on the list see them too. "
+    + 'If the owner lets you in as a guest, this site keeps your name and ID until your time is over or the owner removes you.',
   'This site and the stream go through Cloudflare, which sees your internet address. '
     + 'The picture, the sound and your button presses pass through it encrypted.',
   "If the owner sets you to a direct connection, the stream goes straight between you and the owner's computer, "
