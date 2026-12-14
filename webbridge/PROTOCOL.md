@@ -247,8 +247,7 @@ the contract as follows:
   - `POST /api/watch` has exactly one of these bodies:
     - `{ "on": true }` → `200 { "sdp", "video", "audio" }`: a complete offer
       and the `mid` of each track. It replaces the one before, which is closed
-      first. `409` when no game runs, or when its picture is not H.264; `500`
-      when no offer could be made.
+      first. `409` when no game runs, `500` when no offer could be made.
     - `{ "answer": "<sdp>" }` → `204` once it is connected. `504` when it is
       not after 6 s, or ends meanwhile; it is closed then. `409` when nothing
       was offered, `400` when it is not an answer to the offer (or a second
@@ -258,9 +257,10 @@ the contract as follows:
   - The PeerConnection has two sendonly tracks, both with their SSRC in the
     offer, no DataChannel and no ICE servers (Cloudflare can be reached from
     everywhere). `CHIAKI_FORCE_RELAY` is for players and changes nothing here.
-    Video is H.264, payload type 96, `42e01f`, packetization mode 1; the
-    stream itself says what it really is (the log has it, once per
-    connection). It answers NACKs and is paced at 40 Mbit/s. Audio is Opus,
+    Video is in the codec of the game, as the console sends it, payload type
+    96: H.264 (`42e01f`, packetization mode 1; the stream itself says what it
+    really is) or H.265 (Main, level 5.0). Whoever watches needs a browser that
+    can show it. It answers NACKs and is paced at 50 Mbit/s. Audio is Opus,
     payload type 111, the console's own frames.
   - Nothing is sent before it is connected and a keyframe came. A PLI or FIR
     leads to a request for a keyframe, at most one every 5 s for all who watch;

@@ -14,6 +14,7 @@ const TRIES = 3;
 
 const NO_PICTURE = { text: "The picture didn't come. Check your internet, then try again.", go: 'Try again' };
 const ELSEWHERE = { text: 'You started to watch in another tab, so it stopped here.', go: 'Watch here' };
+const NO_H265 = "This game is in H.265, which this browser can't show. Try another browser or device.";
 
 let site = null;
 let playing = false;
@@ -98,9 +99,11 @@ async function look(v) {
 
 const away = () => hiddenAt && Date.now() - hiddenAt > HIDDEN_MS;
 
+const blind = () => site.hevc && !globalThis.RTCRtpReceiver?.getCapabilities('video')?.codecs.some((c) => c.mimeType.toLowerCase() === 'video/h265');
+
 function go() {
   clearTimeout(again);
-  if (!wanted || stuck || viewer || !site?.on || away()) return;
+  if (!wanted || stuck || viewer || !site?.on || blind() || away()) return;
   const wait = triedAt + AGAIN_MS - Date.now();
   if (wait > 0) again = setTimeout(go, wait);
   else connect();
@@ -156,6 +159,7 @@ export const watchingText = (n) => (n === 0 ? 'Nobody is watching.' : n === 1 ? 
 function message() {
   if (stuck) return stuck.text;
   if (!site.allowed) return 'Watching is switched off for now.';
+  if (blind()) return NO_H265;
   if (site.on || viewer) return 'Getting the picture…';
   return playing ? 'No picture right now. It comes back by itself.' : 'The picture comes back with the next game.';
 }
@@ -171,12 +175,12 @@ function draw() {
     video.hidden = !picture;
     says.hidden = picture;
     if (says.textContent !== text) says.textContent = text; // only a change is read out
-    spinner.hidden = picture || !!stuck || !site.allowed || !(site.on || viewer);
+    spinner.hidden = picture || !!stuck || !site.allowed || blind() || !(site.on || viewer);
     retry.hidden = !stuck;
     retry.lastChild.data = stuck?.go || '';
     count.textContent = watchingText(site.viewers);
-    rowCount.textContent = site.elsewhere ? "You're watching in another tab." : site.on ? watchingText(site.viewers) : 'Nothing to watch right now.';
-    watchButton.setAttribute('aria-disabled', String(!site.on));
+    rowCount.textContent = site.elsewhere ? "You're watching in another tab." : blind() ? NO_H265 : site.on ? watchingText(site.viewers) : 'Nothing to watch right now.';
+    watchButton.setAttribute('aria-disabled', String(!site.on || blind()));
   }
   if (mine && !at.getClientRects().length) focusPage();
 }

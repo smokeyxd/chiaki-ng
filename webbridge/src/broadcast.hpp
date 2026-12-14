@@ -28,9 +28,10 @@ public:
 		std::string sdp, video_mid, audio_mid;
 	};
 
-	// need_keyframe: called with every frame until a keyframe comes; whoever
-	// answers it decides how often the console is really asked.
-	explicit Broadcast(std::function<void()> need_keyframe);
+	// hevc: the game is in H.265, otherwise in H.264. need_keyframe: called with
+	// every frame until a keyframe comes; whoever answers it decides how often
+	// the console is really asked.
+	Broadcast(bool hevc, std::function<void()> need_keyframe);
 	~Broadcast();
 
 	// Both throw when it cannot be done. The offer has all candidates in it.
@@ -69,12 +70,16 @@ private:
 		std::atomic<bool> keyframe_wanted{true};
 	};
 
+	class Pacer;
+
 	void push(const uint8_t *data, size_t size, bool video);
 	void sender_loop();
 	void send(const Frame &frame);
 
+	const bool hevc;
 	const std::function<void()> need_keyframe;
 	const std::shared_ptr<State> state = std::make_shared<State>();
+	const std::shared_ptr<Pacer> pacer;
 
 	std::mutex pc_mutex;
 	bool closed = false;

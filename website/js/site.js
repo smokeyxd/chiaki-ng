@@ -116,7 +116,7 @@ function qualityCard() {
   });
   const codec = choice({ label: 'Codec', options: Object.entries(CODECS), value: '', pick: (v) => set({ codec: v }) });
   const codecHelp = h('p', { class: 'help' },
-    "H.265 usually looks better at the same bitrate, but nobody can watch then. Browsers that can't show it get H.264.");
+    "H.265 usually looks better at the same bitrate, but not every browser can show it. Players get H.264 then, people who watch get no picture.");
   const bitrate = choice({
     label: 'Bitrate (Mbit/s)',
     options: [...BITRATES.map((n) => [n, n]), ['custom', 'Custom']],

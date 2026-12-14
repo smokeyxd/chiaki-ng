@@ -705,9 +705,7 @@ void BridgeServer::handle_watch(const httplib::Request &req, httplib::Response &
 		return fail(409, "no game is running");
 	if(has_on)
 	{
-		if(s->hevc)
-			return fail(409, "the picture is not H.264");
-		const auto next = std::make_shared<Broadcast>([source = std::weak_ptr<Source>(s->source)] {
+		const auto next = std::make_shared<Broadcast>(s->hevc, [source = std::weak_ptr<Source>(s->source)] {
 			if(auto src = source.lock())
 				src->request_idr_for_viewers();
 		});

@@ -6,6 +6,7 @@
 
 #include <opus/opus.h>
 
+#include <algorithm>
 #include <random>
 #include <stdexcept>
 
@@ -13,16 +14,54 @@ static constexpr auto kGatherTimeout = std::chrono::seconds(3);
 
 static constexpr uint8_t kVideoPayloadType = 96;
 static constexpr uint8_t kAudioPayloadType = 111;
+// What the PS5 writes into its H.265: Main, level 5.0.
+static constexpr auto kHevcFormat = "level-id=150;profile-id=1;tier-flag=0;tx-mode=SRST";
 
 // A keyframe is many times the size of the other frames. Spread out, it does
-// not push the player's own packets aside. The interval is long because Windows
-// wakes up late; twice as late, this still carries 20 Mbit/s.
-static constexpr double kPaceBitsPerSecond = 40e6;
-static constexpr auto kPaceInterval = std::chrono::milliseconds(10);
+// not push the player's own packets aside.
+// shortcut: enough for a game of 30 Mbit/s, the most the site lets an owner
+// choose; raise it with that.
+static constexpr double kPaceBitsPerSecond = 50e6;
+static constexpr auto kPaceBurst = std::chrono::milliseconds(5);
 static constexpr size_t kMaxPacedPackets = 2000;
 
-Broadcast::Broadcast(std::function<void()> need_keyframe_)
-	: need_keyframe(std::move(need_keyframe_))
+// Goes by the clock. rtc::PacingHandler sends a fixed amount per wake-up, and
+// the server's Windows wakes a thread up only 64 times a second, however short
+// the wait: 26 Mbit/s of a game of 30 got out. Sending thread only.
+class Broadcast::Pacer : public rtc::MediaHandler
+{
+public:
+	void outgoing(rtc::message_vector &messages, const rtc::message_callback &send) override
+	{
+		if(waiting.empty())
+			due = std::max(due, Clock::now() - kPaceBurst);
+		waiting.insert(waiting.end(), messages.begin(), messages.end());
+		messages.clear();
+		to_sfu = send;
+		flush();
+	}
+
+	void flush()
+	{
+		const auto now = Clock::now();
+		while(!waiting.empty() && due <= now)
+		{
+			const auto packet = waiting.front();
+			waiting.pop_front();
+			due += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(packet->size() * 8 / kPaceBitsPerSecond));
+			to_sfu(packet);
+		}
+	}
+
+	std::deque<rtc::message_ptr> waiting;
+	Clock::time_point due;
+
+private:
+	rtc::message_callback to_sfu;
+};
+
+Broadcast::Broadcast(bool hevc_, std::function<void()> need_keyframe_)
+	: hevc(hevc_), need_keyframe(std::move(need_keyframe_)), pacer(std::make_shared<Pacer>())
 {
 	sender_thread = std::thread([this] { sender_loop(); });
 }
@@ -70,15 +109,22 @@ Broadcast::Offer Broadcast::offer()
 		{
 			const uint32_t ssrc = rd();
 			rtc::Description::Video video("video", rtc::Description::Direction::SendOnly);
-			video.addH264Codec(kVideoPayloadType);
+			if(hevc)
+				video.addH265Codec(kVideoPayloadType, kHevcFormat);
+			else
+				video.addH264Codec(kVideoPayloadType);
 			video.addSSRC(ssrc, "chiaki", "chiaki", "chiaki-video");
 			video_track = pc->addTrack(video);
 			auto config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "chiaki", kVideoPayloadType,
-					rtc::H264RtpPacketizer::ClockRate);
-			auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, config);
+					rtc::RtpPacketizer::VideoClockRate);
+			std::shared_ptr<rtc::RtpPacketizer> packetizer;
+			if(hevc)
+				packetizer = std::make_shared<rtc::H265RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, config);
+			else
+				packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, config);
 			packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(config));
 			packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>());
-			packetizer->addToChain(std::make_shared<rtc::PacingHandler>(kPaceBitsPerSecond, kPaceInterval, kMaxPacedPackets));
+			packetizer->addToChain(pacer);
 			packetizer->addToChain(std::make_shared<rtc::PliHandler>([state = state] { state->keyframe_wanted = true; }));
 			video_track->setMediaHandler(packetizer);
 		}
@@ -192,11 +238,18 @@ void Broadcast::sender_loop()
 		Frame frame;
 		{
 			std::unique_lock<std::mutex> lock(queue_mutex);
-			queue_cv.wait(lock, [this] { return stopping || !queue.empty(); });
+			const auto ready = [this] { return stopping || !queue.empty(); };
+			if(pacer->waiting.empty())
+				queue_cv.wait(lock, ready);
+			else
+				queue_cv.wait_until(lock, pacer->due, ready);
 			if(stopping)
 				return;
-			frame = std::move(queue.front());
-			queue.pop_front();
+			if(!queue.empty())
+			{
+				frame = std::move(queue.front());
+				queue.pop_front();
+			}
 			if(overrun)
 			{
 				overrun = false;
@@ -206,11 +259,14 @@ void Broadcast::sender_loop()
 		}
 		try
 		{
-			send(frame);
+			if(!frame.data.empty())
+				send(frame);
+			pacer->flush();
 		}
 		catch(const std::exception &e)
 		{
 			CHIAKI_LOGW(bridge_log(), "webbridge: watching: send failed: %s", e.what());
+			pacer->waiting.clear();
 		}
 	}
 }
@@ -230,14 +286,16 @@ void Broadcast::send(const Frame &frame)
 		audio_rtp_config->timestamp += samples;
 		return;
 	}
-	if(scan_annexb(data, size, false).keyframe)
+	if(pacer->waiting.size() > kMaxPacedPackets)
+	{
+		started = false;
+		state->keyframe_wanted = true;
+		return;
+	}
+	if(scan_annexb(data, size, hevc).keyframe)
 	{
 		if(!started)
-			foreach_nal(data, size, false, [&](uint8_t type, size_t, size_t nal) {
-				if(type == 7 && nal + 3 < size)
-					CHIAKI_LOGI(bridge_log(), "webbridge: watching: the picture starts, H.264 profile %02x%02x%02x",
-							data[nal + 1], data[nal + 2], data[nal + 3]);
-			});
+			CHIAKI_LOGI(bridge_log(), "webbridge: watching: the picture starts, %s", hevc ? "H.265" : "H.264");
 		started = true;
 		state->keyframe_wanted = false;
 	}
