@@ -7,6 +7,8 @@
  *
  *   "video": negotiated, id 0, ordered, maxRetransmits 3  (binary fragments)
  *   "input": negotiated, id 2, reliable ordered           (JSON text)
+ *   "pad":   negotiated, id 6, unordered, no retransmits  (number + JSON text)
+ *            the controller's state, when the bridge knows this channel
  */
 
 function selectedPair(stats) {
@@ -27,12 +29,7 @@ function selectedPair(stats) {
 }
 
 export class RtcSession {
-  /**
-   * @param {import('./signaling.js').Signaling} signaling
-   * @param {RTCIceServer[]} [iceServers] — STUN/TURN minted by the bridge
-   *   (Cloudflare TURN). Empty on LAN: host candidates suffice there.
-   */
-  constructor(signaling, iceServers = []) {
+  constructor(signaling, iceServers = [], pad = false) {
     this.signaling = signaling;
     this.isWs = false;
     this.pc = new RTCPeerConnection({ iceServers });
@@ -41,21 +38,15 @@ export class RtcSession {
         (iceServers.length === 1 ? 'y' : 'ies') + ' (TURN fallback available)');
     }
 
-    /** @type {(data: ArrayBuffer) => void} fired per video fragment */
     this.onVideoData = () => {};
-    /** @type {(msg: object) => void} fired per input-DC JSON message */
     this.onInputMessage = () => {};
-    /** @type {(state: string) => void} */
     this.onConnectionState = () => {};
-    /** @type {() => void} first time both channels + ICE are up */
     this.onReady = () => {};
 
     this._readyFired = false;
     this._pendingCandidates = [];
     this._haveRemote = false;
 
-    // Negotiated channels must exist before the SDP answer is generated so
-    // the SCTP association carries them; ids/settings must mirror the bridge.
     this.videoDC = this.pc.createDataChannel('video', {
       negotiated: true,
       id: 0,
@@ -82,13 +73,19 @@ export class RtcSession {
         const msg = JSON.parse(ev.data);
         if (msg && typeof msg === 'object') this.onInputMessage(msg);
       } catch (e) {
-        /* malformed input message — ignore */
       }
     };
     this.inputDC.onopen = () => this._maybeReady();
 
-    // Remote audio: hand the track to a hidden <audio> element and let the
-    // browser's jitter buffer / FEC / PLC do the work.
+    // The bridge skips a state that was overtaken by a newer one, by its number.
+    this.padDC = pad ? this.pc.createDataChannel('pad', {
+      negotiated: true,
+      id: 6,
+      ordered: false,
+      maxRetransmits: 0,
+    }) : null;
+    this._padSent = 0;
+
     this.audioEl = document.createElement('audio');
     this.audioEl.autoplay = true;
     this.audioEl.setAttribute('playsinline', '');
@@ -120,12 +117,11 @@ export class RtcSession {
     };
   }
 
-  /** Telemetry: which candidate pair won (host = direct, relay = TURN). */
   async _logSelectedPair() {
     try {
       const way = selectedPair(await this.pc.getStats());
       if (way) this.signaling.log('[rtc] selected pair: local=' + way.local + ' remote=' + way.remote);
-    } catch { /* stats unavailable */ }
+    } catch { }
   }
 
   _maybeReady() {
@@ -147,25 +143,16 @@ export class RtcSession {
         this._audioBlocked = false;
         this.signaling.log('[audio] playing');
       }).catch((e) => {
-        // Autoplay policy (iOS Safari & friends): retry on first gesture.
         this._audioBlocked = true;
         this.signaling.log('[audio] autoplay blocked: ' + (e && e.name));
       });
     }
   }
 
-  /**
-   * Call from any user-gesture handler; unblocks audio if autoplay was denied.
-   */
   resumeAudio() {
     if (this._audioBlocked || this.audioEl.paused) this._tryPlayAudio();
   }
 
-  /**
-   * Handle the bridge's SDP offer: setRemote → createAnswer → setLocal →
-   * signal the answer. Flushes any candidates that raced the offer.
-   * @param {string} sdp
-   */
   async acceptOffer(sdp) {
     await this.pc.setRemoteDescription({ type: 'offer', sdp });
     this._haveRemote = true;
@@ -176,10 +163,6 @@ export class RtcSession {
     this._pendingCandidates = [];
   }
 
-  /**
-   * Trickled remote candidate from the bridge.
-   * @param {string} candidate @param {string} mid
-   */
   addRemoteCandidate(candidate, mid) {
     const init = { candidate, sdpMid: mid };
     if (!this._haveRemote) {
@@ -196,24 +179,25 @@ export class RtcSession {
   }
 
   /**
-   * Send a JSON message on the input DC.
+   * Send a JSON message to the bridge: a controller state on the pad DC if there is one, anything else on the input DC.
    * @param {object} msg — e.g. {t:'cs',...} / {t:'idr'}
-   * @returns {boolean} true if the channel accepted it
+   * @returns {boolean} true if it can get lost on the way
    */
   sendInput(msg) {
-    if (this.inputDC.readyState !== 'open') return false;
+    const pad = msg.t === 'cs' && this.padDC?.readyState === 'open';
+    const dc = pad ? this.padDC : this.inputDC;
+    if (dc.readyState !== 'open') return false;
     try {
-      this.inputDC.send(JSON.stringify(msg));
-      return true;
-    } catch (e) {
-      return false;
-    }
+      dc.send((pad ? ++this._padSent + ' ' : '') + JSON.stringify(msg));
+    } catch (e) { }
+    return pad;
   }
 
-  /** For the stats box: bytes received on the video DC so far, and how far away the bridge is. */
+  /** Bytes received on the video DC so far, how far away the bridge is, and whether the way there is a direct one. */
   async getNumbers() {
     let bytes = 0;
     let ping = '';
+    let direct = false;
     try {
       const stats = await this.pc.getStats();
       stats.forEach((s) => {
@@ -222,25 +206,28 @@ export class RtcSession {
         }
       });
       const way = selectedPair(stats);
+      direct = !!way && way.local !== 'relay' && way.remote !== 'relay';
       if (way && way.ping !== undefined) {
-        ping = Math.round(way.ping * 1000) + ' ms, ' + (way.local === 'relay' || way.remote === 'relay' ? 'relay' : 'direct');
+        ping = Math.round(way.ping * 1000) + ' ms, ' + (direct ? 'direct' : 'relay');
       }
     } catch (e) {
-      /* stats unavailable */
     }
-    return { bytes, ping };
+    return { bytes, ping, direct };
   }
 
   close() {
     try {
       this.videoDC.close();
-    } catch (e) { /* noop */ }
+    } catch (e) { }
     try {
       this.inputDC.close();
-    } catch (e) { /* noop */ }
+    } catch (e) { }
+    try {
+      this.padDC?.close();
+    } catch (e) { }
     try {
       this.pc.close();
-    } catch (e) { /* noop */ }
+    } catch (e) { }
     if (this.audioEl) {
       this.audioEl.srcObject = null;
       this.audioEl.remove();

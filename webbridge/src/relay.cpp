@@ -6,9 +6,16 @@
 
 #include <rtc/global.hpp>
 
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <random>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 using nlohmann::json;
 
@@ -19,6 +26,33 @@ static uint32_t now_ms32()
 }
 
 static void discard(rtc::message_variant) {}
+
+void *library_function(const char *name)
+{
+#ifdef _WIN32
+	const HMODULE lib = GetModuleHandleA("libdatachannel.dll");
+	return lib ? (void *)GetProcAddress(lib, name) : nullptr;
+#else
+	return dlsym(RTLD_DEFAULT, name);
+#endif
+}
+
+// Less skips frames from 80 ms round trip on. More brings little, and a line that
+// is too slow loses more.
+static constexpr unsigned kLeastWindowMs = 100;
+static constexpr unsigned kMaxWindowKbps = 50000;
+
+using SetLeastWindow = void (*)(uint32_t bytes);
+static SetLeastWindow set_least_window()
+{
+	return (SetLeastWindow)library_function("rtcSetLeastSctpWindow");
+}
+
+void relay_set_least_window(unsigned kbps)
+{
+	if(const auto set = set_least_window())
+		set(std::min(kbps, kMaxWindowKbps) * kLeastWindowMs / 8);
+}
 
 // Route libdatachannel/libjuice logs (ICE candidate gathering, TURN
 // allocation, DTLS) into the bridge log, and size the library's send buffer.
@@ -37,6 +71,20 @@ void relay_init(bool verbose)
 	// 200 ms round trip down.
 	rtc::SctpSettings sctp;
 	sctp.sendBufferSize = 512 * 1024;
+	// By default 10 packets go out at once, and after every pause between two
+	// frames the window is cut to that: a frame then takes two or three round
+	// trips. Without a least window a lost packet would cost more than that brings.
+	if(set_least_window())
+	{
+		sctp.maxBurst = 0;
+		// By default the wait before a repeat doubles up to 10 s, so after a line
+		// stood still the picture came back long after the line did. With as many
+		// attempts a dead line is given up after 20 s, as before.
+		sctp.maxRetransmitTimeout = std::chrono::milliseconds(400);
+		sctp.maxRetransmitAttempts = 50;
+	}
+	else
+		CHIAKI_LOGW(bridge_log(), "webbridge: libdatachannel without libdatachannel-window.patch: pictures take some round trips longer");
 	rtc::SetSctpSettings(sctp);
 }
 
@@ -67,7 +115,8 @@ Relay::~Relay()
 
 void Relay::setup_pc()
 {
-	std::lock_guard<std::mutex> lock(pc_mutex);
+	std::lock_guard<std::mutex> no_signals(signal_mutex);
+	std::unique_lock<std::mutex> lock(pc_mutex);
 	if(closed)
 		return;
 
@@ -77,8 +126,6 @@ void Relay::setup_pc()
 	{
 		for(const auto &url : entry.urls)
 		{
-			// libjuice can do STUN and TURN over UDP only; the browser gets
-			// the full list (incl. turns/tcp) via signaling instead.
 			bool stun = url.rfind("stun:", 0) == 0;
 			bool turn_udp = url.rfind("turn:", 0) == 0 && url.find("transport=udp") != std::string::npos;
 			if(!stun && !turn_udp)
@@ -104,18 +151,8 @@ void Relay::setup_pc()
 		cfg.iceServers.emplace_back("stun:stun.l.google.com:19302");
 	if(turn_count)
 		CHIAKI_LOGI(bridge_log(), "webbridge: relay using %zu TURN server(s)", turn_count);
-	// Direct P2P from behind a home router: pin all ICE traffic to one UDP
-	// port (CHIAKI_ICE_PORT) so it can be port-forwarded / firewall-pinholed.
-	// With that single port reachable from the internet, the bridge's srflx
-	// candidate works bidirectionally and no relay is needed.
 	if(const char *ip = std::getenv("CHIAKI_ICE_PORT"); ip && *ip)
 	{
-		// Accept "PORT" or "BEGIN-END". A range (rather than one fixed port)
-		// lets libjuice pick a fresh port per connection, avoiding the ICE
-		// role-conflict / TURN 437 collisions that fixed-port reuse causes on
-		// reconnects. Deliberately NOT enableIceUdpMux: mux demuxes by
-		// connection and drops DTLS it can't map; plain per-connection sockets
-		// handle STUN + DTLS + media cleanly. Forward this whole UDP range.
 		uint16_t begin = 0, end = 0;
 		if(const char *dash = strchr(ip, '-'))
 		{
@@ -131,11 +168,6 @@ void Relay::setup_pc()
 			CHIAKI_LOGI(bridge_log(), "webbridge: pinning ICE to UDP ports %u-%u (forward this range)", begin, end);
 		}
 	}
-	// Cap the MTU so the DTLS handshake (large certificate packets) fragments
-	// into datagrams that survive a low-MTU direct path. STUN checks are tiny
-	// and always cross, so an MTU black hole shows up as "ICE connects, DTLS
-	// stalls" — exactly the direct-path symptom here. The relay path hides it
-	// because Cloudflare re-segments.
 	if(const char *m = std::getenv("CHIAKI_MTU"); m && *m)
 	{
 		int mtu = atoi(m);
@@ -145,10 +177,6 @@ void Relay::setup_pc()
 			CHIAKI_LOGI(bridge_log(), "webbridge: MTU capped at %d", mtu);
 		}
 	}
-	// Bind ICE to one local interface (the forwarded IPv4 LAN address). This
-	// drops the IPv6 srflx candidate, which would otherwise half-open for
-	// remote clients (residential IPv6 inbound is firewalled) and could be
-	// nominated over the working, port-forwarded IPv4 path.
 	if(const char *ba = std::getenv("CHIAKI_BIND_ADDR"); ba && *ba)
 	{
 		cfg.bindAddress = ba;
@@ -174,12 +202,9 @@ void Relay::setup_pc()
 	// the browser gets no channels of its own, and all of ours have a reader.
 	pc->onDataChannel([](std::shared_ptr<rtc::DataChannel> dc) { dc->close(); });
 	pc->onLocalDescription([this](rtc::Description desc) {
-		// Don't emit the offer here — wait for gathering (see send_offer_now).
 		(void)desc;
 	});
 	pc->onLocalCandidate([this, relay_only](rtc::Candidate cand) {
-		// Candidates found after the offer was sent trickle normally; those
-		// before are already embedded in the offer's SDP.
 		if(offer_sent.load())
 		{
 			if(cbs.signal_out)
@@ -226,7 +251,6 @@ void Relay::setup_pc()
 		audio_track->setMediaHandler(packetizer);
 	}
 
-	// --- Video DC: ordered + 3 retransmits (see PROTOCOL.md for rationale).
 	{
 		rtc::DataChannelInit init;
 		init.reliability.unordered = false;
@@ -251,7 +275,6 @@ void Relay::setup_pc()
 		});
 	}
 
-	// --- Input DC: reliable + ordered (defaults).
 	{
 		rtc::DataChannelInit init;
 		init.negotiated = true;
@@ -263,9 +286,6 @@ void Relay::setup_pc()
 		});
 	}
 
-	// --- Mic DC (browser -> bridge): raw 48 kHz mono s16le PCM chunks.
-	// Unordered + lossy: a late voice frame is worthless, and the lib's
-	// encoder tolerates gaps far better than bursts of stale audio.
 	{
 		rtc::DataChannelInit init;
 		init.reliability.unordered = true;
@@ -281,16 +301,40 @@ void Relay::setup_pc()
 			}
 		});
 	}
-	pc->setLocalDescription();
+
+	// --- Pad DC (browser -> bridge): "<n> <json>", a controller state and its
+	// number. Unordered + lossy: a lost one holds nothing up, and one that a
+	// newer one has overtaken is dropped.
+	{
+		rtc::DataChannelInit init;
+		init.reliability.unordered = true;
+		init.reliability.maxRetransmits = 0;
+		init.negotiated = true;
+		init.id = 6;
+		pad_dc = pc->createDataChannel("pad", init);
+		pad_dc->onMessage([this, highest = uint64_t(0)](rtc::message_variant msg) mutable {
+			if(!std::holds_alternative<std::string>(msg) || !cbs.input_json)
+				return;
+			const auto &s = std::get<std::string>(msg);
+			uint64_t n = 0;
+			const auto [end, err] = std::from_chars(s.data(), s.data() + s.size(), n);
+			const size_t digits = end - s.data();
+			if(err != std::errc() || digits == s.size() || *end != ' ' || n <= highest)
+				return;
+			highest = n;
+			cbs.input_json(s.substr(digits + 1));
+		});
+	}
+	// This looks up the relay's address, which can take seconds.
+	const auto pc_local = pc;
+	lock.unlock();
+	pc_local->setLocalDescription();
 }
 
 void Relay::setup()
 {
 	setup_pc();
 
-	// Safety net: if gathering stalls (e.g. a STUN/TURN server is slow or
-	// unreachable), don't hold the offer forever — send whatever we have and
-	// let the rest trickle. TURN allocation is normally done within ~3 s.
 	offer_timer_thread = std::thread([this]() {
 		std::unique_lock<std::mutex> lock(offer_mutex);
 		auto wait = [&] { offer_cv.wait_for(lock, std::chrono::seconds(6), [this] { return offer_timer_stop || relay_silent; }); };
@@ -326,8 +370,6 @@ void Relay::setup()
 
 void Relay::send_offer_now()
 {
-	// Emit the local description (offer) with all candidates gathered so far
-	// embedded in the SDP. Idempotent: only the first call wins.
 	if(offer_sent.exchange(true))
 		return;
 	{
@@ -346,7 +388,7 @@ void Relay::send_offer_now()
 	auto desc = pc_local->localDescription();
 	if(!desc)
 	{
-		offer_sent.store(false); // allow a later retry
+		offer_sent.store(false);
 		return;
 	}
 	if(cbs.signal_out)
@@ -357,16 +399,21 @@ void Relay::send_offer_now()
 
 void Relay::handle_signal(const json &msg)
 {
-	std::lock_guard<std::mutex> lock(pc_mutex);
-	if(!pc)
+	std::lock_guard<std::mutex> signals(signal_mutex);
+	std::shared_ptr<rtc::PeerConnection> pc_local;
+	{
+		std::lock_guard<std::mutex> lock(pc_mutex);
+		pc_local = pc;
+	}
+	if(!pc_local)
 		return;
 	const std::string type = msg.value("type", "");
 	try
 	{
 		if(type == "answer")
-			pc->setRemoteDescription(rtc::Description(msg.value("sdp", ""), "answer"));
+			pc_local->setRemoteDescription(rtc::Description(msg.value("sdp", ""), "answer"));
 		else if(type == "candidate")
-			pc->addRemoteCandidate(rtc::Candidate(msg.value("candidate", ""), msg.value("mid", "")));
+			pc_local->addRemoteCandidate(rtc::Candidate(msg.value("candidate", ""), msg.value("mid", "")));
 	}
 	catch(const std::exception &e)
 	{
@@ -387,7 +434,7 @@ void Relay::close_pc()
 {
 	std::unique_lock<std::mutex> lock(pc_mutex);
 	const auto pc_local = pc;
-	const auto video = video_dc, input = input_dc, mic = mic_dc;
+	const auto video = video_dc, input = input_dc, mic = mic_dc, pad = pad_dc;
 	// Taking a callback away waits until it has returned, and some of them
 	// want this lock.
 	lock.unlock();
@@ -397,6 +444,8 @@ void Relay::close_pc()
 		input->onMessage(discard);
 	if(mic)
 		mic->onMessage(discard);
+	if(pad)
+		pad->onMessage(discard);
 	if(pc_local)
 	{
 		pc_local->onStateChange(nullptr);
@@ -409,8 +458,6 @@ void Relay::close_pc()
 
 void Relay::set_audio_params(unsigned rate, unsigned channels, unsigned samples_per_frame)
 {
-	// RTP timestamps for Opus always tick at 48 kHz regardless of the coded
-	// rate; chiaki streams 48 kHz anyway.
 	(void)rate;
 	(void)channels;
 	audio_samples_per_frame = samples_per_frame ? samples_per_frame : 480;
@@ -448,8 +495,6 @@ void Relay::send_video(const uint8_t *data, size_t size, bool keyframe)
 		idr_pending = !keyframe;
 		if(keyframe)
 		{
-			// Hold the newest keyframe so the stream starts decodable the
-			// moment the channel opens.
 			std::lock_guard<std::mutex> lock(pending_mutex);
 			pending_keyframe.assign(data, data + size);
 		}
@@ -489,7 +534,6 @@ void Relay::send_video(const uint8_t *data, size_t size, bool keyframe)
 		std::lock_guard<std::mutex> lock(queue_mutex);
 		if(queue.size() >= kMaxQueuedFrames)
 		{
-			// Drop oldest delta frames; keyframes stay.
 			for(auto it = queue.begin(); it != queue.end();)
 			{
 				if(!it->keyframe)

@@ -120,14 +120,17 @@ export function openMenu(session, pad, onClose) {
     leave.hidden = false;
     leave.focus();
   });
-  const confirm = h('div', { class: 'confirm', role: 'group', 'aria-label': 'Leave? Your turn ends.', hidden: true },
-    h('span', {}, 'Leave? Your turn ends.'),
+  const sure = h('span');
+  const confirm = h('div', { class: 'confirm', role: 'group', hidden: true },
+    sure,
     h('div', { class: 'dialog-actions' }, stay, button('Leave', 'danger', () => session.leave())));
   const leave = menuRow({
     icon: 'log-out',
     text: 'Leave session',
     danger: true,
     click: () => {
+      sure.textContent = session.leaving(); // only now: somebody may have joined since the menu opened
+      confirm.setAttribute('aria-label', sure.textContent);
       leave.hidden = true;
       confirm.hidden = false;
       stay.focus();

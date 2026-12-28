@@ -64,7 +64,7 @@ export function listen(onState, onTrouble) {
     if (msg.t === 'signal' && running && msg.play === running.id) running.receive(msg.msg);
     if (msg.t !== 'state') return;
     // While the stream was away the end of the session may have been said.
-    if (first && running && running.on && (!msg.mine || msg.mine.play !== running.id)) running.receive({ type: 'quit', reason: 'Connection to bridge lost' });
+    if (first && running && running.on && ![msg.mine?.play, msg.seat?.play].includes(running.id)) running.receive({ type: 'quit', reason: 'Connection to bridge lost' });
     first = false;
     onState(msg);
   };
@@ -83,6 +83,7 @@ export class Signaling {
     this.onmessage = () => {};
     this.onclose = () => {};
     this.onbinary = () => {};
+    this.join = false;
     this.on = false;
     this.closed = false;
     this.queue = [];
@@ -94,7 +95,7 @@ export class Signaling {
     running = this;
     let reason = '';
     try {
-      await api('api/play', { tab: TAB, play: this.id, hevc });
+      await api('api/play', { tab: TAB, play: this.id, hevc, join: this.join });
       this.on = true;
     } catch (e) {
       this.on = !(e.status < 500); // without a clear no it may have begun all the same

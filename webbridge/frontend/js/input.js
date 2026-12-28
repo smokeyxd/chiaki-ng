@@ -1,15 +1,15 @@
 /**
  * input.js — merges keyboard, Gamepad API and the virtual touch overlay into
- * one controller state, sent on the input DataChannel as
+ * one controller state, sent to the bridge as
  * `{"t":"cs", b, l2, r2, lx, ly, rx, ry}` (PROTOCOL.md "Input DC").
  *
- * Send policy: poll at 60 Hz, transmit on change, and re-send at least every
- * 50 ms while any input is held (every 200 ms when idle) as a keepalive for
- * the bridge's dead-man. While the stream menu is open the console gets a
- * neutral state instead, and the controller moves in the menu.
+ * Send policy: look every 4 ms and at every key of the keyboard, transmit on
+ * change, and re-send at least every 50 ms while any input is held (every
+ * 200 ms when idle) as a keepalive for the bridge's dead-man. While the stream
+ * menu is open the console gets a neutral state instead, and the controller
+ * moves in the menu.
  */
 
-/** Chiaki button bitmask (PROTOCOL.md). */
 export const BTN = {
   CROSS: 1 << 0,
   MOON: 1 << 1,
@@ -53,7 +53,6 @@ export const BUTTONS = [
 ];
 const PS_BUTTON = { name: 'ps', flag: BTN.PS, label: 'PS' };
 
-/** W3C standard-mapping gamepad button index → chiaki flag (6/7 are analog). */
 const GAMEPAD_MAP = {
   0: BTN.CROSS,
   1: BTN.MOON,
@@ -75,6 +74,9 @@ const GAMEPAD_MAP = {
 const SONY_PAD = /054c|dualsense|dualshock/i;
 
 const STICK_MAX = 32767;
+const LOOK_MS = 4;
+// When a change that can get lost goes out again: about 12 and 30 ms after it, and a little less, so that it is not the look after that.
+const AGAIN_MS = [11, 29];
 const PS_HOLD_MS = 500;
 const PS_TAP_MS = 100;
 const NAV_DELAY_MS = 400;
@@ -137,8 +139,6 @@ export const keyNames = (codes) => codes.map((code) => code
   .replace(/^Arrow/, '')
   .replace(/^(Shift)(Left|Right)$/, '$2 $1'));
 
-/** @param {number} v -1..1 → i16 (linear passthrough — no deadzone, no
- *  anti-deadzone; the console applies its own deadzone). */
 function axisToI16(v) {
   const s = Math.round(v * STICK_MAX);
   return Math.max(-STICK_MAX, Math.min(STICK_MAX, s));
@@ -146,7 +146,6 @@ function axisToI16(v) {
 
 const held = (st) => st.b | (st.l2 > 30 ? BTN.L2 : 0) | (st.r2 > 30 ? BTN.R2 : 0);
 
-/** Larger-magnitude wins when two sources drive the same stick axis. */
 function domAxis(a, b) {
   return Math.abs(b) > Math.abs(a) ? b : a;
 }
@@ -172,11 +171,9 @@ export class InputManager {
     this.rumbleGate = 0;
     this._lastHaptic = false;
 
-    /** @type {Set<string>} pressed KeyboardEvent.code values */
     this.keys = new Set();
-    this.wasdMode = /** @type {'dpad'|'stick'} */ ('stick');
+    this.wasdMode = ('stick');
 
-    // Virtual gamepad overlay contribution (set by VirtualGamepad).
     this.overlayState = { b: 0, l2: 0, r2: 0, lx: 0, ly: 0, rx: 0, ry: 0 };
 
     this.allowed = ~0;
@@ -190,6 +187,8 @@ export class InputManager {
     this.gamepadSeen = false;
     this._lastSentJson = '';
     this._lastSentAt = 0;
+    this._changedAt = 0;
+    this._again = AGAIN_MS.length;
     this._timer = 0;
 
     this._onKeyDown = (e) => this._keyDown(e);
@@ -202,7 +201,7 @@ export class InputManager {
     window.addEventListener('keyup', this._onKeyUp);
     window.addEventListener('blur', this._onBlur);
     this._refreshGamepadActive();
-    this._timer = setInterval(() => this._tick(), 16);
+    this._timer = setInterval(() => this._tick(), LOOK_MS);
   }
 
   detach() {
@@ -240,8 +239,6 @@ export class InputManager {
     this._ps = pad.b & BTN.PS ? { at: 0, used: true } : null;
   }
 
-  /* ── keyboard ── */
-
   _keyDown(e) {
     this.onUserGesture();
     if (e.code === 'Escape') {
@@ -261,7 +258,9 @@ export class InputManager {
     }
     if (this._isMapped(e.code)) {
       e.preventDefault();
-      if (!e.repeat) this.keys.add(e.code); // a repeat is a key that was already down in the menu
+      if (e.repeat) return; // a key that was already down in the menu
+      this.keys.add(e.code);
+      this._tick();
     }
   }
 
@@ -270,6 +269,7 @@ export class InputManager {
     if (this._isMapped(e.code)) {
       e.preventDefault();
       this.keys.delete(e.code);
+      this._tick();
     }
   }
 
@@ -287,21 +287,19 @@ export class InputManager {
       if (m.btn) st.b |= m.btn;
       else if (m.trigger) st[m.trigger] = 255;
     }
-    // WASD: left stick by default, d-pad after F2.
     const w = this.keys.has('KeyW');
     const a = this.keys.has('KeyA');
     const s = this.keys.has('KeyS');
     const d = this.keys.has('KeyD');
     if (this.wasdMode === 'stick') {
       if (a !== d) st.lx = d ? STICK_MAX : -STICK_MAX;
-      if (w !== s) st.ly = s ? STICK_MAX : -STICK_MAX; // positive = down
+      if (w !== s) st.ly = s ? STICK_MAX : -STICK_MAX;
     } else {
       if (w) st.b |= BTN.DPAD_UP;
       if (s) st.b |= BTN.DPAD_DOWN;
       if (a) st.b |= BTN.DPAD_LEFT;
       if (d) st.b |= BTN.DPAD_RIGHT;
     }
-    // IJKL: right stick.
     const i = this.keys.has('KeyI');
     const j = this.keys.has('KeyJ');
     const k = this.keys.has('KeyK');
@@ -310,8 +308,6 @@ export class InputManager {
     if (i !== k) st.ry = k ? STICK_MAX : -STICK_MAX;
     return st;
   }
-
-  /* ── gamepad ── */
 
   _refreshGamepadActive() {
     const active = findPad() !== null;
@@ -334,7 +330,7 @@ export class InputManager {
     st.l2 = gp.buttons[6] ? Math.round(gp.buttons[6].value * 255) : 0;
     st.r2 = gp.buttons[7] ? Math.round(gp.buttons[7].value * 255) : 0;
     st.lx = axisToI16(gp.axes[0] || 0);
-    st.ly = axisToI16(gp.axes[1] || 0); // positive = down (chiaki convention)
+    st.ly = axisToI16(gp.axes[1] || 0);
     st.rx = axisToI16(gp.axes[2] || 0);
     st.ry = axisToI16(gp.axes[3] || 0);
     return st;
@@ -389,8 +385,6 @@ export class InputManager {
     if (this._nav.back && !was.back) this.onNav('back');
   }
 
-  /* ── merge + send ── */
-
   _tick() {
     const now = performance.now();
     this._refreshGamepadActive();
@@ -436,10 +430,16 @@ export class InputManager {
     const json = JSON.stringify(state);
     const active = state.b !== 0 || state.l2 !== 0 || state.r2 !== 0 || state.lx !== 0
       || state.ly !== 0 || state.rx !== 0 || state.ry !== 0;
-    if (json !== this._lastSentJson || now - this._lastSentAt >= (active ? 50 : 200)) {
+    const changed = json !== this._lastSentJson;
+    const again = now - this._changedAt >= AGAIN_MS[this._again];
+    if (changed || again || now - this._lastSentAt >= (active ? 50 : 200)) {
       this._lastSentJson = json;
       this._lastSentAt = now;
-      this.send(state);
+      const canGetLost = this.send(state);
+      if (changed) {
+        this._changedAt = now;
+        this._again = canGetLost ? 0 : AGAIN_MS.length;
+      } else if (again) this._again++;
     }
   }
 
@@ -494,7 +494,6 @@ export class InputManager {
         });
       if (p && p.catch) p.catch(() => {});
     } catch (e) {
-      /* actuator type unsupported */
     }
   }
 }

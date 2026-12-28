@@ -19,6 +19,7 @@ $('play').append(say);
 
 let clockOn = 0;
 let endsAt = null;
+let others = false; // somebody plays along: player 1 may put the controller down, as it would end their game too
 let touchedAt = 0;
 let last = null;
 
@@ -36,6 +37,7 @@ function handsOn(msg) {
 
 export function setTurn(state) {
   endsAt = state.endsAt;
+  others = state.seats.length > 0;
 }
 
 export function startTurn(session, onIdle) {
@@ -57,9 +59,9 @@ export function startTurn(session, onIdle) {
       setText(time, left <= 60 ? shortLeft(endsAt) : mmss(left));
       if (left <= 10) setText(say, '10 seconds left.');
     }
-    if (!session.played) touchedAt = Date.now();
+    if (!session.played || (others && !session.signaling.join)) touchedAt = Date.now();
     const still = Date.now() - touchedAt;
-    const text = still > IDLE_NOTE_MS ? 'Still there? Move a stick or press X, or your turn ends in a minute.'
+    const text = still > IDLE_NOTE_MS ? `Still there? Move a stick or press X, or ${session.signaling.join ? 'you leave the game' : 'your turn ends'} in a minute.`
       : endsAt && left <= 60 && left > 50 ? 'Your turn ends in 1 minute.' : '';
     if (note.hidden !== !text || note.textContent !== text) {
       note.hidden = !text;

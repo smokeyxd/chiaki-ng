@@ -1,0 +1,197 @@
+diff --git a/cmake/Modules/FindLibNice.cmake b/cmake/Modules/FindLibNice.cmake
+index 4777ef0..506da49 100644
+--- a/cmake/Modules/FindLibNice.cmake
++++ b/cmake/Modules/FindLibNice.cmake
+@@ -20,7 +20,7 @@ if (NOT TARGET LibNice::LibNice)
+     find_package(GLIB REQUIRED COMPONENTS gio gobject gmodule gthread)
+ 
+     list(APPEND LIBNICE_INCLUDE_DIRS ${GLIB_INCLUDE_DIRS})
+-    list(APPEND LIBNICE_LIBRARIES ${GLIB_GOBJECT_LIBRARIES} ${GLIB_LIBRARIES})
++    list(APPEND LIBNICE_LIBRARIES ${GLIB_GIO_LIBRARIES} ${GLIB_GOBJECT_LIBRARIES} ${GLIB_LIBRARIES})
+ 
+     if (LIBNICE_FOUND)
+         add_library(LibNice::LibNice UNKNOWN IMPORTED)
+diff --git a/src/impl/icetransport.cpp b/src/impl/icetransport.cpp
+index 4f41d6c..aa4f181 100644
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -790,6 +790,18 @@ void IceTransport::gatherLocalCandidates(string mid, std::vector<IceServer> addi
+ 	if (!nice_agent_gather_candidates(mNiceAgent.get(), mStreamId)) {
+ 		throw std::runtime_error("Failed to gather local ICE candidates");
+ 	}
++
++	// A whole video frame goes out at once. Windows' 64 KiB do not take that: it refuses the rest.
++	GPtrArray *sockets = nice_agent_get_sockets(mNiceAgent.get(), mStreamId, 1);
++	for (guint i = 0; i < sockets->len; ++i) {
++		GError *error = nullptr;
++		if (!g_socket_set_option(G_SOCKET(g_ptr_array_index(sockets, i)), SOL_SOCKET, SO_SNDBUF,
++		                         1024 * 1024, &error)) {
++			PLOG_WARNING << "Could not enlarge the send buffer: " << error->message;
++			g_error_free(error);
++		}
++	}
++	g_ptr_array_unref(sockets);
+ }
+ 
+ optional<string> IceTransport::getLocalAddress() const {
+diff --git a/src/impl/sctptransport.cpp b/src/impl/sctptransport.cpp
+index 8b81bac..ef12336 100644
+--- a/src/impl/sctptransport.cpp
++++ b/src/impl/sctptransport.cpp
+@@ -51,6 +51,12 @@
+ using namespace std::chrono_literals;
+ using namespace std::chrono;
+ 
++extern "C" {
++extern uint32_t sctp_least_cwnd; // usrsctp: netinet/sctp_output.c
++// Looked up by name at run time. In bytes, for every connection.
++RTC_CPP_EXPORT void rtcSetLeastSctpWindow(uint32_t bytes) { sctp_least_cwnd = bytes; }
++}
++
+ namespace rtc::impl {
+ 
+ using utils::to_uint16;
+@@ -145,6 +151,9 @@ void SctpTransport::SetSettings(const SctpSettings &s) {
+ 	// Heartbeat interval
+ 	usrsctp_sysctl_set_sctp_heartbeat_interval_default(
+ 	    to_uint32(s.heartbeatInterval.value_or(10000ms).count()));
++
++	// Or one message repeated 30 times ends the connection, long before the attempts above are over
++	usrsctp_sysctl_set_sctp_max_retran_chunk(0);
+ }
+ 
+ void SctpTransport::Cleanup() {
+diff --git a/deps/usrsctp/usrsctplib/netinet/sctp_callout.c b/deps/usrsctp/usrsctplib/netinet/sctp_callout.c
+index ee6cd4c..8b83d89 100755
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_callout.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_callout.c
+@@ -195,10 +195,18 @@ sctp_timeout(void *arg SCTP_UNUSED)
+ void *
+ user_sctp_timer_iterate(void *arg)
+ {
++	uint32_t elapsed = TIMEOUT_INTERVAL;
++#if defined(_WIN32)
++	ULONGLONG last = GetTickCount64();
++#endif
++
+ 	sctp_userspace_set_threadname("SCTP timer");
+ 	for (;;) {
+ #if defined(_WIN32)
+ 		Sleep(TIMEOUT_INTERVAL);
++		/* It takes 16 ms or more: counted as 10, every timer would be that much late. */
++		elapsed = (uint32_t)(GetTickCount64() - last);
++		last += elapsed;
+ #else
+ 		struct timespec amount, remaining;
+ 
+@@ -211,7 +219,7 @@ user_sctp_timer_iterate(void *arg)
+ 		if (atomic_cmpset_int(&SCTP_BASE_VAR(timer_thread_should_exit), 1, 1)) {
+ 			break;
+ 		}
+-		sctp_handle_tick(sctp_msecs_to_ticks(TIMEOUT_INTERVAL));
++		sctp_handle_tick(sctp_msecs_to_ticks(elapsed));
+ 	}
+ 	return (NULL);
+ }
+diff --git a/deps/usrsctp/usrsctplib/netinet/sctp_indata.c b/deps/usrsctp/usrsctplib/netinet/sctp_indata.c
+index fbfcb05..43790c6 100755
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_indata.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_indata.c
+@@ -3609,6 +3609,7 @@ sctp_strike_gap_ack_chunks(struct sctp_tcb *stcb, struct sctp_association *asoc,
+ 		if (tp1->sent == SCTP_DATAGRAM_RESEND) {
+ 			struct sctp_nets *alt;
+ 
++			asoc->least_cwnd_lost++;
+ 			/* fix counts and things */
+ 			if (SCTP_BASE_SYSCTL(sctp_logging_level) & SCTP_FLIGHT_LOGGING_ENABLE) {
+ 				sctp_misc_ints(SCTP_FLIGHT_LOG_DOWN_RSND,
+diff --git a/deps/usrsctp/usrsctplib/netinet/sctp_output.c b/deps/usrsctp/usrsctplib/netinet/sctp_output.c
+index c24ecd2..97c2a00 100644
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_output.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_output.c
+@@ -10347,6 +10347,12 @@ sctp_chunk_retransmission(struct sctp_inpcb *inp,
+ 					break;
+ 				}
+ 			}
++			/*
++			 * After a timeout only this packet goes out, and
++			 * nothing more until it is acknowledged. Unasked,
++			 * the peer may take 200 ms for that (RFC 7053).
++			 */
++			mtod(chk->data, struct sctp_data_chunk *)->ch.chunk_flags |= SCTP_DATA_SACK_IMMEDIATELY;
+ 			m = sctp_copy_mbufchain(chk->data, m, &endofchain, 0, chk->send_size, chk->copy_by_ref);
+ 			if (m == NULL) {
+ 				SCTP_LTRACE_ERR_RET(inp, stcb, NULL, SCTP_FROM_SCTP_OUTPUT, ENOMEM);
+@@ -10620,6 +10626,48 @@ sctp_timer_validation(struct sctp_inpcb *inp,
+ 	return;
+ }
+ 
++/* In bytes, for every association; 0 for none. */
++uint32_t sctp_least_cwnd = 0;
++
++/*
++ * No loss and no timeout keeps the window below sctp_least_cwnd: on a line
++ * that loses a packet now and then, halving it each time makes a video too
++ * slow for good. Only when more than 1 of 16 chunks gets lost it is halved,
++ * and comes back in 16 steps while that is over. In 128 while chunks wait on
++ * the line (the round trip is longer than it was): then the line is too slow
++ * for it, and would only overflow again.
++ */
++static void
++sctp_keep_least_cwnd(struct sctp_association *asoc)
++{
++	struct sctp_nets *net;
++	uint32_t all, least, srtt;
++
++	net = TAILQ_FIRST(&asoc->nets);
++	srtt = (net != NULL) ? (uint32_t)net->lastsa >> SCTP_RTT_SHIFT : 0;
++	if ((srtt > 0) &&
++	    ((asoc->least_cwnd_srtt == 0) || (srtt < asoc->least_cwnd_srtt))) {
++		asoc->least_cwnd_srtt = srtt;
++	}
++	all = asoc->sending_seq - asoc->least_cwnd_tsn + asoc->least_cwnd_lost;
++	if (all >= 128) {
++		if (asoc->least_cwnd_lost * 16 > all) {
++			asoc->least_cwnd_cut += (sctp_least_cwnd - asoc->least_cwnd_cut) / 2;
++		} else {
++			asoc->least_cwnd_cut -= min(asoc->least_cwnd_cut,
++			    sctp_least_cwnd / ((srtt > asoc->least_cwnd_srtt + 15) ? 128 : 16));
++		}
++		asoc->least_cwnd_tsn = asoc->sending_seq;
++		asoc->least_cwnd_lost = 0;
++	}
++	least = sctp_least_cwnd - min(asoc->least_cwnd_cut, sctp_least_cwnd);
++	TAILQ_FOREACH(net, &asoc->nets, sctp_next) {
++		if (net->cwnd < least) {
++			net->cwnd = least;
++		}
++	}
++}
++
+ void
+ sctp_chunk_output(struct sctp_inpcb *inp,
+     struct sctp_tcb *stcb,
+@@ -10659,6 +10707,7 @@ sctp_chunk_output(struct sctp_inpcb *inp,
+ 	}
+ #endif
+ 	asoc = &stcb->asoc;
++	sctp_keep_least_cwnd(asoc);
+ do_it_again:
+ 	/* The Nagle algorithm is only applied when handling a send call. */
+ 	if (from_where == SCTP_OUTPUT_FROM_USR_SEND) {
+diff --git a/deps/usrsctp/usrsctplib/netinet/sctp_structs.h b/deps/usrsctp/usrsctplib/netinet/sctp_structs.h
+index 894137a..40c408d 100755
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_structs.h
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_structs.h
+@@ -1257,6 +1257,11 @@ struct sctp_association {
+ 	uint8_t use_precise_time;
+ 	uint64_t sctp_features;
+ 	uint32_t max_cwnd;
++	/* see sctp_keep_least_cwnd() */
++	uint32_t least_cwnd_cut;	/* bytes that it is lower now */
++	uint32_t least_cwnd_tsn;	/* sending_seq when counting began */
++	uint32_t least_cwnd_lost;	/* chunks lost since then */
++	uint32_t least_cwnd_srtt;	/* the shortest round trip so far, in ms */
+ 	uint16_t port; /* remote UDP encapsulation port */
+ 	/*
+ 	 * The mapping array is used to track out of order sequences above

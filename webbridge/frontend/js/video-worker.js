@@ -1,19 +1,22 @@
 /**
- * video-worker.js — VideoDecoder + OffscreenCanvas worker for chiaki-web.
+ * video-worker.js — VideoDecoder worker for chiaki-web.
  *
  * Receives complete Annex-B access units from the main thread (see video.js),
  * derives decoder configuration from the in-band parameter sets, decodes with
- * WebCodecs and paints frames onto the transferred OffscreenCanvas.
+ * WebCodecs and hands the frames back when their time has come. The main thread
+ * draws them: only there does a canvas reach the screen without waiting for the
+ * browser's next refresh.
  *
- * Messages in:  {type:'init', canvas, codec}
- *               {type:'frame', data:ArrayBuffer, keyframe:boolean, backendTs:number}
+ * Messages in:  {type:'init', codec}
+ *               {type:'frame', data:ArrayBuffer, keyframe:boolean, backendTs:number, arrived:number}
  *               {type:'frameLoss'} — main saw a frameId gap
+ *               {type:'holdback', on:boolean}
+ *               {type:'drawn', at:number} — the main thread is done with the last picture; at 0 it was not drawn
  *               {type:'stop'}
  * Messages out: {type:'requestIdr'} {type:'stats',...} {type:'firstFrame'}
+ *               {type:'picture', frame:VideoFrame} — one at a time, the next one after 'drawn'
  *               {type:'fatal', msg}
  */
-
-/* ────────────────────────── Annex-B / NAL helpers ───────────────────────── */
 
 const H264_NAL_SPS = 7;
 const H264_NAL_PPS = 8;
@@ -21,14 +24,7 @@ const HEVC_NAL_VPS = 32;
 const HEVC_NAL_SPS = 33;
 const HEVC_NAL_PPS = 34;
 
-/**
- * Split an Annex-B buffer into NAL units (start codes removed).
- * Accepts both 3-byte and 4-byte start codes.
- * @param {Uint8Array} buf
- * @returns {Uint8Array[]}
- */
 function splitNals(buf) {
-  /** @type {Uint8Array[]} */
   const out = [];
   const len = buf.length;
   let i = 0;
@@ -51,11 +47,6 @@ function splitNals(buf) {
   return out;
 }
 
-/**
- * Strip emulation-prevention bytes (00 00 03 → 00 00) from a NAL unit,
- * returning a fresh Uint8Array.
- * @param {Uint8Array} nal
- */
 function deEmulate(nal) {
   const out = new Uint8Array(nal.length);
   let o = 0;
@@ -79,25 +70,18 @@ function bytesEqual(a, b) {
   return true;
 }
 
-/** Holds the current parameter sets and knows when configuration is possible. */
 class ParamSets {
-  /** @param {'h264'|'hevc'} codec */
   constructor(codec) {
     this.codec = codec;
-    /** @type {Uint8Array|null} */ this.sps = null;
-    /** @type {Uint8Array|null} */ this.pps = null;
-    /** @type {Uint8Array|null} */ this.vps = null;
+    this.sps = null;
+    this.pps = null;
+    this.vps = null;
   }
 
   ready() {
     return this.codec === 'hevc' ? !!(this.vps && this.sps && this.pps) : !!(this.sps && this.pps);
   }
 
-  /**
-   * Scan an AU for parameter sets.
-   * @param {Uint8Array[]} nals
-   * @returns {boolean} true if any parameter set CHANGED (or first appeared)
-   */
   absorb(nals) {
     let changed = false;
     for (const n of nals) {
@@ -128,37 +112,32 @@ class ParamSets {
   }
 }
 
-/* ─────────────────── codec strings + description records ────────────────── */
-
-/** avc1.PPCCLL from the SPS profile/compat/level bytes. */
 function h264CodecString(sps) {
   if (!sps || sps.length < 4) return 'avc1.64002a';
   const hex = (b) => b.toString(16).padStart(2, '0');
   return 'avc1.' + hex(sps[1]) + hex(sps[2]) + hex(sps[3]);
 }
 
-/** AVCDecoderConfigurationRecord (avcC) with one SPS and one PPS. */
 function buildAvcC(sps, pps) {
   const out = new Uint8Array(11 + sps.length + pps.length);
   let o = 0;
-  out[o++] = 1; // version
+  out[o++] = 1;
   out[o++] = sps[1];
   out[o++] = sps[2];
   out[o++] = sps[3];
-  out[o++] = 0xff; // 4-byte NALU lengths
-  out[o++] = 0xe1; // one SPS
+  out[o++] = 0xff;
+  out[o++] = 0xe1;
   out[o++] = sps.length >> 8;
   out[o++] = sps.length & 0xff;
   out.set(sps, o);
   o += sps.length;
-  out[o++] = 1; // one PPS
+  out[o++] = 1;
   out[o++] = pps.length >> 8;
   out[o++] = pps.length & 0xff;
   out.set(pps, o);
   return out;
 }
 
-/** MSB-first bit reader with unsigned Exp-Golomb, for SPS walking. */
 class BitReader {
   constructor(bytes) {
     this.b = bytes;
@@ -181,24 +160,18 @@ class BitReader {
   }
 }
 
-/**
- * Walk a de-emulated HEVC SPS far enough to learn chroma format and bit
- * depths (needed for a well-formed hvcC). Defaults to 4:2:0 8-bit on error.
- * @param {Uint8Array} spsClean — de-emulated, includes 2-byte NAL header
- */
 function hevcSpsFormatInfo(spsClean) {
   const info = { chroma: 1, lumaMinus8: 0, chromaMinus8: 0 };
   try {
     const r = new BitReader(spsClean.subarray(2));
-    r.u(4); // vps id
+    r.u(4);
     const maxSub = r.u(3);
-    r.u(1); // temporal nesting
-    // profile_tier_level: 96 bits of general PTL
-    r.u(8); // profile_space/tier/profile_idc
-    r.u(32); // compatibility flags
+    r.u(1);
+    r.u(8);
     r.u(32);
-    r.u(16); // 48 constraint bits
-    r.u(8); // level idc
+    r.u(32);
+    r.u(16);
+    r.u(8);
     const profPresent = [];
     const lvlPresent = [];
     for (let i = 0; i < maxSub; i++) {
@@ -215,38 +188,29 @@ function hevcSpsFormatInfo(spsClean) {
       }
       if (lvlPresent[i]) r.u(8);
     }
-    r.ue(); // sps id
+    r.ue();
     info.chroma = r.ue();
     if (info.chroma === 3) r.u(1);
-    r.ue(); // width
-    r.ue(); // height
+    r.ue();
+    r.ue();
     if (r.u(1)) {
       r.ue();
       r.ue();
       r.ue();
-      r.ue(); // conformance window
+      r.ue();
     }
     info.lumaMinus8 = r.ue();
     info.chromaMinus8 = r.ue();
   } catch (e) {
-    /* keep defaults */
   }
   return info;
 }
 
-/**
- * hvc1.P.C.Lxxx.B0 from the SPS profile-tier-level.
- * @param {Uint8Array} sps — raw SPS NAL (may contain emulation bytes)
- */
 function hevcCodecString(sps) {
   if (!sps || sps.length < 6) return 'hvc1.1.6.L153.B0';
   const rbsp = deEmulate(sps.subarray(2));
-  // rbsp[0]: sps header byte; rbsp[1]: profile_space/tier/profile_idc;
-  // rbsp[2..5]: profile compatibility flags; rbsp[6..11]: constraint flags;
-  // rbsp[12]: general_level_idc.
   const profileIdc = rbsp.length > 1 ? rbsp[1] & 0x1f : 1;
   const tier = rbsp.length > 1 && rbsp[1] & 0x20 ? 'H' : 'L';
-  // Compatibility field: the 32 compat flags in bit-reversed order, hex.
   let compat = 6;
   if (rbsp.length > 5) {
     const flags =
@@ -256,18 +220,10 @@ function hevcCodecString(sps) {
     compat = (rev >>> 0).toString(16);
   }
   let level = rbsp.length > 12 ? rbsp[12] : 153;
-  if (level < 30) level = 153; // implausible level → safe 5.1
+  if (level < 30) level = 153;
   return `hvc1.${profileIdc}.${compat}.${tier}${level}.B0`;
 }
 
-/**
- * HEVCDecoderConfigurationRecord (hvcC).
- *
- * The PTL bytes come from the DE-EMULATED SPS (emulation bytes shift the
- * fixed offsets), and the parameter-set arrays also carry de-emulated NALs:
- * Chromium cross-checks the array SPS against the header PTL and rejects the
- * config when raw emulation bytes make them disagree.
- */
 function buildHvcC(vps, sps, pps) {
   const v = deEmulate(vps);
   const s = deEmulate(sps);
@@ -277,19 +233,19 @@ function buildHvcC(vps, sps, pps) {
 
   const out = new Uint8Array(23 + 3 * 5 + v.length + s.length + p.length);
   let o = 0;
-  out[o++] = 1; // version
-  out.set(s.subarray(3, 15), o); // 12 bytes general PTL
+  out[o++] = 1;
+  out.set(s.subarray(3, 15), o);
   o += 12;
-  out[o++] = 0xf0; // min_spatial_segmentation (reserved bits set)
+  out[o++] = 0xf0;
   out[o++] = 0x00;
-  out[o++] = 0xfc; // parallelismType
+  out[o++] = 0xfc;
   out[o++] = 0xfc | (fmt.chroma & 3);
   out[o++] = 0xf8 | (fmt.lumaMinus8 & 7);
   out[o++] = 0xf8 | (fmt.chromaMinus8 & 7);
-  out[o++] = 0; // avgFrameRate
   out[o++] = 0;
-  out[o++] = 0x0f; // 1 temporal layer, nested, 4-byte lengths
-  out[o++] = 3; // three arrays
+  out[o++] = 0;
+  out[o++] = 0x0f;
+  out[o++] = 3;
   for (const [type, nal] of [
     [HEVC_NAL_VPS, v],
     [HEVC_NAL_SPS, s],
@@ -307,44 +263,30 @@ function buildHvcC(vps, sps, pps) {
 }
 
 const H264_CODEC_FALLBACKS = [
-  'avc1.64002a', // High 4.2
+  'avc1.64002a',
   'avc1.640028',
   'avc1.64001f',
-  'avc1.4d002a', // Main 4.2
+  'avc1.4d002a',
   'avc1.4d0028',
-  'avc1.42e02a', // Constrained Baseline 4.2
+  'avc1.42e02a',
   'avc1.42e01e',
 ];
 
 const HEVC_AVCC_FALLBACKS = [
-  'hvc1.1.6.L153.B0', // Main, level 5.1 — typical 1080p60
+  'hvc1.1.6.L153.B0',
   'hvc1.1.6.L150.B0',
   'hvc1.1.6.L123.B0',
   'hvc1.1.6.L120.B0',
   'hvc1.1.2.L153.B0',
-  'hvc1.2.4.L153.B0', // Main10
+  'hvc1.2.4.L153.B0',
 ];
 
 const SDR_COLOR = {
   colorSpace: { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false },
 };
 
-/* ───────────────────── chunk packaging (Annex-B / AVCC) ──────────────────── */
-
-/**
- * Repackage an AU for the decoder.
- *
- * annexB mode: 4-byte start codes, all NALs kept (Chromium's Annex-B keyframe
- * analyzer needs the parameter sets in-band).
- * AVCC mode: 4-byte big-endian length prefixes, parameter sets stripped (they
- * live in the description) and, for HEVC, leading non-IRAP NALs dropped so
- * the first NAL is an IRAP (Chromium validates this).
- *
- * @param {Uint8Array} au @param {'h264'|'hevc'} codec @param {boolean} annexB
- */
 function packageAu(au, codec, annexB) {
   const nals = splitNals(au);
-  /** @type {Uint8Array[]} */
   const keep = [];
   let total = 0;
   let sawIrap = false;
@@ -356,7 +298,7 @@ function packageAu(au, codec, annexB) {
         if (t === HEVC_NAL_VPS || t === HEVC_NAL_SPS || t === HEVC_NAL_PPS) continue;
         if (!sawIrap) {
           if (t >= 16 && t <= 21) sawIrap = true;
-          else if (t >= 32) continue; // SEI/other non-VCL before the IRAP
+          else if (t >= 32) continue;
         }
       } else {
         const t = h264NalType(n);
@@ -370,7 +312,7 @@ function packageAu(au, codec, annexB) {
   let o = 0;
   for (const n of keep) {
     if (annexB) {
-      out[o + 3] = 1; // 00 00 00 01
+      out[o + 3] = 1;
     } else {
       out[o] = n.length >>> 24;
       out[o + 1] = (n.length >>> 16) & 0xff;
@@ -383,24 +325,12 @@ function packageAu(au, codec, annexB) {
   return out;
 }
 
-/* ─────────────────────────────── pacer ──────────────────────────────────── */
-
-/**
- * HoldbackPacer — minimal presentation reserve keyed off backendTs.
- *
- * Transit delay = now - backendTs (two unrelated clocks, so only variation
- * matters). The minimum delay seen recently is the baseline; each frame's
- * excess over the baseline samples the jitter. The reserve targets the p95 of
- * that excess (clamped to 0..MAX) and each frame is held for whatever part of
- * the reserve it has not already spent in flight. Same shape as a full
- * FramePacer, so one can drop in behind schedule()/reset() later.
- */
 class HoldbackPacer {
   constructor() {
-    this.MAX = 25; // ms — cap; beyond this latency hurts more than judder
+    this.MAX = 25;
     this.WINDOW_MS = 2000;
-    this.DEADBAND = 3; // ms — snap tiny reserves to zero
-    this.RESYNC = 500; // ms — discontinuity → rebase
+    this.DEADBAND = 3;
+    this.RESYNC = 500;
     this.reset();
   }
 
@@ -408,16 +338,10 @@ class HoldbackPacer {
     this.primed = false;
     this.baseline = 0;
     this.target = 0;
-    /** @type {{t:number, ex:number}[]} */
     this.samples = [];
     this.lastControl = 0;
   }
 
-  /**
-   * @param {number} backendTs — sender clock ms (0 = unknown → no hold)
-   * @param {number} now — performance.now()
-   * @returns {number} presentation deadline in the local clock
-   */
   schedule(backendTs, now) {
     if (!(backendTs > 0)) return now;
     const delay = now - backendTs;
@@ -428,7 +352,6 @@ class HoldbackPacer {
       this.target = 0;
       return now;
     }
-    // Baseline follows the best path down instantly, up only slowly.
     this.baseline = Math.min(delay, this.baseline + 0.05);
     const excess = delay - this.baseline;
     this.samples.push({ t: now, ex: excess });
@@ -442,7 +365,6 @@ class HoldbackPacer {
       const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, (sorted.length * 0.95) | 0)] : 0;
       let t = Math.min(this.MAX, p95 * 1.15);
       if (t < this.DEADBAND) t = 0;
-      // Rise immediately, fall gently.
       this.target = t > this.target ? t : Math.max(t, this.target - 1);
     }
     const wait = this.target - excess;
@@ -450,24 +372,20 @@ class HoldbackPacer {
   }
 }
 
-/* ───────────────────────────── worker state ─────────────────────────────── */
-
 const W = {
-  /** @type {OffscreenCanvas|null} */ canvas: null,
-  /** @type {(OffscreenCanvasRenderingContext2D|null)} */ ctx: null,
-  /** @type {'h264'|'hevc'} */ codec: 'h264',
-  /** @type {VideoDecoder|null} */ decoder: null,
-  /** @type {ParamSets|null} */ params: null,
+  codec: 'h264',
+  decoder: null,
+  params: null,
   configured: false,
   configuring: false,
   annexBMode: false,
 
-  /** @type {{data:Uint8Array, keyframe:boolean, backendTs:number}[]} */
   pendingAus: [],
-  /** @type {{frame:VideoFrame, presentAt:number}[]} */
   renderQueue: [],
   pacer: new HoldbackPacer(),
-  renderLoopArmed: false,
+  holdback: true,
+  renderTimer: 0,
+  handedOver: null,
 
   referenceValid: true,
   recoveryAttempts: 0,
@@ -478,7 +396,7 @@ const W = {
   lastChunkTs: 0,
 
   stats: { decoded: 0, rendered: 0, dropped: 0 },
-  fpsWindow: /** @type {number[]} */ ([]),
+  drawn: [],
   lastStatsPost: 0,
 
   DECODE_QUEUE_MAX: 8,
@@ -487,7 +405,6 @@ const W = {
   MAX_RENDER_QUEUE: 6,
 };
 
-// Diagnostic note relayed to the bridge log via the main thread.
 function note(msg) {
   post({ type: 'log', msg: '[video-worker] ' + msg });
 }
@@ -504,13 +421,11 @@ function askForIdr(reason) {
   post({ type: 'requestIdr', reason });
 }
 
-/* ─────────────────────────── decoder lifecycle ──────────────────────────── */
-
 function newDecoder() {
   if (W.decoder) {
     try {
       W.decoder.close();
-    } catch (e) { /* already closed */ }
+    } catch (e) { }
   }
   W.configured = false;
   W.configuring = false;
@@ -535,8 +450,6 @@ function recoverDecoder() {
   W.pendingAus.length = 0;
   W.referenceValid = false;
   W.pacer.reset();
-  // Keep W.params: a recovery keyframe is not guaranteed to repeat the
-  // parameter sets, and the cached ones are still valid for this stream.
   newDecoder();
   if (W.params && W.params.ready()) configureDecoder();
   askForIdr('decoder-error');
@@ -545,23 +458,9 @@ function recoverDecoder() {
 function closeQuietly(frame) {
   try {
     frame.close();
-  } catch (e) { /* already closed */ }
+  } catch (e) { }
 }
 
-/**
- * Build the ordered list of decoder configs to try.
- *
- * HEVC: Annex-B first — hev1.* strings with NO description (Chromium's HEVC
- * keyframe validation only parses start codes), from the SPS-derived string
- * down through common fallbacks, each with and without an explicit color
- * space; then AVCC hvc1.* configs with an hvcC description.
- *
- * H.264: avc1 + avcC description first (SPS-derived string, then common
- * fallbacks), progressively dropping colorSpace → dimensions → description.
- *
- * Each entry carries `annexB` so decode packaging matches the config.
- * @returns {{config: VideoDecoderConfig, annexB: boolean}[]}
- */
 function buildConfigCandidates() {
   const dims = { codedWidth: 1920, codedHeight: 1080 };
   const lat = { optimizeForLatency: true };
@@ -592,12 +491,10 @@ function buildConfigCandidates() {
       }
       cands.push({ config: { codec: primary, description: desc.buffer }, annexB: false });
     }
-    // Last-ditch: bare Annex-B without dimensions.
     cands.push({ config: { codec: hev1, ...lat }, annexB: true });
     return cands;
   }
 
-  // H.264
   const primary = h264CodecString(W.params.sps);
   const desc = buildAvcC(W.params.sps, W.params.pps);
   const strings = [primary];
@@ -609,10 +506,8 @@ function buildConfigCandidates() {
     });
     cands.push({ config: { codec, description: desc.buffer, ...dims, ...lat }, annexB: false });
   }
-  // Progressive degradation on the primary string:
   cands.push({ config: { codec: primary, description: desc.buffer, ...lat }, annexB: false });
   cands.push({ config: { codec: primary, description: desc.buffer } , annexB: false });
-  // No description at all → Annex-B input.
   cands.push({ config: { codec: primary, ...dims, ...lat }, annexB: true });
   cands.push({ config: { codec: primary }, annexB: true });
   return cands;
@@ -648,7 +543,6 @@ async function configureDecoder() {
       return;
     } catch (e) {
       tried.push(tag + '!cfg:' + (e && e.name));
-      // configure() itself refused — move on down the waterfall.
     }
   }
   W.configuring = false;
@@ -657,23 +551,16 @@ async function configureDecoder() {
 }
 
 function flushPendingAus() {
-  // A decoder must see a keyframe first; drop leading deltas.
   while (W.pendingAus.length && !W.pendingAus[0].keyframe) {
     W.pendingAus.shift();
     W.stats.dropped++;
   }
   const backlog = W.pendingAus;
   W.pendingAus = [];
-  for (const au of backlog) decodeAu(au.data, au.keyframe, au.backendTs);
+  for (const au of backlog) decodeAu(au.data, au.keyframe, au.backendTs, au.arrived);
 }
 
-/* ─────────────────────────────── decoding ───────────────────────────────── */
-
-/**
- * @param {Uint8Array} data — complete Annex-B AU
- * @param {boolean} keyframe @param {number} backendTs
- */
-function handleAu(data, keyframe, backendTs) {
+function handleAu(data, keyframe, backendTs, arrived) {
   if (W.stopped) return;
 
   if (!W.sawFirstAu) {
@@ -681,7 +568,6 @@ function handleAu(data, keyframe, backendTs) {
     note('first AU: ' + data.length + 'B keyframe=' + keyframe);
   }
 
-  // Track parameter sets. New/changed ones on a keyframe → (re)configure.
   const nals = splitNals(data);
   const changed = W.params.absorb(nals);
   if (!W.notedParams && W.params.ready()) {
@@ -691,11 +577,9 @@ function handleAu(data, keyframe, backendTs) {
   if (!W.configured) {
     if (W.params.ready()) configureDecoder();
     else if (!keyframe) {
-      // Waiting on parameter sets; nudge for a keyframe once in a while.
       if (W.pendingAus.length % 30 === 29) askForIdr('waiting-for-params');
     }
   } else if (changed && keyframe) {
-    // Stream reconfigured (new SPS/PPS): rebuild the decoder around it.
     console.log('[video-worker] parameter sets changed — reconfiguring');
     for (const item of W.renderQueue) closeQuietly(item.frame);
     W.renderQueue.length = 0;
@@ -704,12 +588,12 @@ function handleAu(data, keyframe, backendTs) {
     configureDecoder();
   }
 
-  decodeAu(data, keyframe, backendTs);
+  decodeAu(data, keyframe, backendTs, arrived);
 }
 
-function decodeAu(data, keyframe, backendTs) {
+function decodeAu(data, keyframe, backendTs, arrived) {
   if (!W.configured) {
-    if (W.pendingAus.length < W.MAX_PENDING) W.pendingAus.push({ data, keyframe, backendTs });
+    if (W.pendingAus.length < W.MAX_PENDING) W.pendingAus.push({ data, keyframe, backendTs, arrived });
     return;
   }
   if (!W.decoder || W.decoder.state === 'closed') {
@@ -722,8 +606,6 @@ function decodeAu(data, keyframe, backendTs) {
     return;
   }
 
-  // Backpressure: if the decode queue stays saturated, shed deltas and
-  // eventually assume the decoder wedged.
   if (!keyframe && W.decoder.decodeQueueSize >= W.DECODE_QUEUE_MAX) {
     const now = performance.now();
     if (W.queueStallSince === 0) W.queueStallSince = now;
@@ -743,7 +625,6 @@ function decodeAu(data, keyframe, backendTs) {
     W.queueStallSince = 0;
   }
 
-  // Chunk timestamps: derive from backendTs (µs), kept strictly monotonic.
   let ts = backendTs > 0 ? backendTs * 1000 : W.frameSeq * 16667;
   if (ts <= W.lastChunkTs) ts = W.lastChunkTs + 1;
   W.lastChunkTs = ts;
@@ -758,7 +639,7 @@ function decodeAu(data, keyframe, backendTs) {
       duration: 16667,
       data: payload,
     });
-    submitTimes.set(ts, { perf: performance.now(), backendTs });
+    submitTimes.set(ts, { perf: performance.now(), backendTs, arrived });
     if (submitTimes.size > 240) submitTimes.clear();
     W.decoder.decode(chunk);
     if (keyframe) W.referenceValid = true;
@@ -768,57 +649,37 @@ function decodeAu(data, keyframe, backendTs) {
   }
 }
 
-/** chunk timestamp (µs) → submit bookkeeping, matched up in output(). */
 const submitTimes = new Map();
 
-/* ─────────────────────────── render scheduling ──────────────────────────── */
-
-/** @param {VideoFrame} frame */
 function onDecodedFrame(frame) {
   W.stats.decoded++;
   W.recoveryAttempts = 0;
 
   const now = performance.now();
-  const submit = submitTimes.get(frame.timestamp);
-  let backendTs = 0;
-  if (submit) {
-    submitTimes.delete(frame.timestamp);
-    backendTs = submit.backendTs;
-  }
+  const { perf = now, backendTs = 0, arrived = performance.timeOrigin + now } = submitTimes.get(frame.timestamp) || {};
+  submitTimes.delete(frame.timestamp);
 
   if (!W.firstFrameSent) {
     W.firstFrameSent = true;
     post({ type: 'firstFrame' });
   }
 
-  const presentAt = W.pacer.schedule(backendTs, now);
+  const presentAt = W.holdback ? W.pacer.schedule(backendTs, now) : now;
   if (W.renderQueue.length >= W.MAX_RENDER_QUEUE) {
-    // Memory bound; drop the oldest queued frame, keep the fresh one.
     closeQuietly(W.renderQueue.shift().frame);
     W.stats.dropped++;
   }
-  W.renderQueue.push({ frame, presentAt });
-  armRenderLoop();
+  W.renderQueue.push({ frame, presentAt, decodeMs: now - perf, arrived });
+  handOver();
 }
 
-function armRenderLoop() {
-  if (W.renderLoopArmed || W.stopped) return;
-  W.renderLoopArmed = true;
-  // rAF exists in workers that own an OffscreenCanvas on modern engines;
-  // fall back to a short timer elsewhere.
-  if (typeof self.requestAnimationFrame === 'function') {
-    self.requestAnimationFrame(renderTick);
-  } else {
-    setTimeout(renderTick, 8);
-  }
-}
-
-function renderTick() {
-  W.renderLoopArmed = false;
-  if (W.stopped) return;
+/**
+ * Give the main thread the freshest picture that is due. Only one at a time: while it is busy the older ones are
+ * dropped here, because a decoder stops when a few of its frames are not closed.
+ */
+function handOver() {
+  if (W.stopped || W.handedOver) return;
   const now = performance.now();
-
-  // Collect all frames that are due; paint only the freshest of them.
   let due = null;
   while (W.renderQueue.length && W.renderQueue[0].presentAt <= now) {
     if (due) {
@@ -827,53 +688,14 @@ function renderTick() {
     }
     due = W.renderQueue.shift();
   }
-  if (due) paint(due.frame);
-  if (W.renderQueue.length) armRenderLoop();
-  postStats(false);
-}
-
-/** @param {VideoFrame} frame */
-function paint(frame) {
-  const w = frame.displayWidth || frame.codedWidth;
-  const h = frame.displayHeight || frame.codedHeight;
-  try {
-    if (W.canvas.width !== w || W.canvas.height !== h) {
-      W.canvas.width = w;
-      W.canvas.height = h;
-    }
-    W.ctx.drawImage(frame, 0, 0, w, h);
-    W.stats.rendered++;
-    W.fpsWindow.push(performance.now());
-    closeQuietly(frame);
-  } catch (e) {
-    // Some engines (WebKit) can refuse drawImage(VideoFrame) on a worker
-    // canvas; go through an ImageBitmap instead.
-    if (!W.notedPaintError) {
-      W.notedPaintError = true;
-      note('drawImage(VideoFrame) failed (' + (e && e.name) + '), using ImageBitmap path');
-    }
-    createImageBitmap(frame)
-      .then((bmp) => {
-        try {
-          W.ctx.drawImage(bmp, 0, 0, w, h);
-          W.stats.rendered++;
-          W.fpsWindow.push(performance.now());
-        } catch (e2) {
-          if (!W.notedBitmapError) {
-            W.notedBitmapError = true;
-            note('ImageBitmap paint failed too: ' + (e2 && e2.name));
-          }
-        }
-        bmp.close();
-      })
-      .catch((e2) => {
-        if (!W.notedBitmapError) {
-          W.notedBitmapError = true;
-          note('createImageBitmap(VideoFrame) failed: ' + (e2 && e2.name));
-        }
-      })
-      .finally(() => closeQuietly(frame));
+  if (due) {
+    W.handedOver = due;
+    post({ type: 'picture', frame: due.frame }, [due.frame]);
+  } else if (W.renderQueue.length) {
+    clearTimeout(W.renderTimer);
+    W.renderTimer = setTimeout(handOver, W.renderQueue[0].presentAt - now);
   }
+  postStats(false);
 }
 
 function postStats(force) {
@@ -881,46 +703,52 @@ function postStats(force) {
   if (!force && now - W.lastStatsPost < 500) return;
   W.lastStatsPost = now;
   const cutoff = now - 2000;
-  while (W.fpsWindow.length && W.fpsWindow[0] < cutoff) W.fpsWindow.shift();
+  while (W.drawn.length && W.drawn[0].at < cutoff) W.drawn.shift();
+  const middle = (key) => W.drawn.map((d) => d[key]).sort((a, b) => a - b)[W.drawn.length >> 1] || 0;
   post({
     type: 'stats',
-    fps: W.fpsWindow.length / 2,
+    fps: W.drawn.length / 2,
     decoded: W.stats.decoded,
     rendered: W.stats.rendered,
     dropped: W.stats.dropped,
     decodeQueue: W.decoder ? W.decoder.decodeQueueSize : 0,
     renderQueue: W.renderQueue.length,
     holdbackMs: Math.round(W.pacer.target * 10) / 10,
+    decodeMs: middle('decodeMs'),
+    drawnMs: middle('drawnMs'),
   });
 }
-
-/* ─────────────────────────── message dispatch ───────────────────────────── */
 
 self.onmessage = (e) => {
   const m = e.data;
   switch (m.type) {
     case 'init': {
-      W.canvas = m.canvas;
       W.codec = m.codec === 'hevc' ? 'hevc' : 'h264';
       W.params = new ParamSets(W.codec);
       if (typeof VideoDecoder === 'undefined') {
         post({ type: 'fatal', msg: 'WebCodecs is not available in this browser' });
         return;
       }
-      W.ctx = W.canvas.getContext('2d', { alpha: false, desynchronized: true });
-      if (!W.ctx) W.ctx = W.canvas.getContext('2d'); // engines picky about options
-      if (!W.ctx) {
-        post({ type: 'fatal', msg: 'could not create canvas context' });
-        return;
-      }
       newDecoder();
       break;
     }
     case 'frame':
-      handleAu(new Uint8Array(m.data), !!m.keyframe, m.backendTs || 0);
+      handleAu(new Uint8Array(m.data), !!m.keyframe, m.backendTs || 0, m.arrived);
+      break;
+    case 'holdback':
+      W.holdback = m.on;
+      W.pacer.reset();
+      break;
+    case 'drawn':
+      if (m.at) {
+        const { decodeMs, arrived } = W.handedOver;
+        W.stats.rendered++;
+        W.drawn.push({ at: m.at - performance.timeOrigin, decodeMs, drawnMs: m.at - arrived });
+      }
+      W.handedOver = null;
+      handOver();
       break;
     case 'frameLoss':
-      // Upstream saw a frameId gap: deltas past it reference missing frames.
       W.referenceValid = false;
       break;
     case 'stop':
@@ -928,7 +756,7 @@ self.onmessage = (e) => {
       if (W.decoder) {
         try {
           W.decoder.close();
-        } catch (e2) { /* already closed */ }
+        } catch (e2) { }
         W.decoder = null;
       }
       for (const item of W.renderQueue) closeQuietly(item.frame);

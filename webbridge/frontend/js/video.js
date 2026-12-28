@@ -3,41 +3,23 @@
  *
  * Reassembles the 17-byte-header fragments from the "video" DataChannel into
  * complete Annex-B access units (PROTOCOL.md "Video fragment format"), detects
- * frameId gaps / stale incomplete frames, and hands finished AUs to the decode
- * worker (VideoDecoder + OffscreenCanvas) with a transferred buffer.
+ * frameId gaps / stale incomplete frames, hands finished AUs to the decode
+ * worker with a transferred buffer, and draws the pictures that come back.
  */
 
 const HEADER_SIZE = 17;
 const FLAG_KEYFRAME = 0x01;
-// An incomplete frame older than this (vs the newest frameId seen) is dead:
-// the channel gave up retransmitting one of its chunks.
 const STALE_FRAME_WINDOW = 4;
 const MAX_PENDING_FRAMES = 16;
 
-/** Serial-number distance a-b for u32 frameIds (handles wrap). */
 function idDelta(a, b) {
-  return (a - b) | 0; // wraps into signed 32-bit distance
+  return (a - b) | 0;
 }
 
-/**
- * @typedef {object} PendingFrame
- * @property {Uint8Array[]} chunks
- * @property {number} received
- * @property {number} total
- * @property {number} bytes
- * @property {boolean} keyframe
- * @property {number} backendTs
- */
-
 export class FrameAssembler {
-  /**
-   * @param {(au: Uint8Array, keyframe: boolean, backendTs: number) => void} onFrame
-   * @param {() => void} onLoss — a frameId gap was observed
-   */
   constructor(onFrame, onLoss) {
     this.onFrame = onFrame;
     this.onLoss = onLoss;
-    /** @type {Map<number, PendingFrame>} */
     this.pending = new Map();
     this.lastDelivered = -1;
     this.newestSeen = -1;
@@ -51,11 +33,10 @@ export class FrameAssembler {
     this.haveDelivered = false;
   }
 
-  /** @param {ArrayBuffer} buf — one DataChannel message (one fragment) */
   push(buf) {
     if (buf.byteLength < HEADER_SIZE) return;
     const dv = new DataView(buf);
-    const frameId = dv.getUint32(0); // big-endian
+    const frameId = dv.getUint32(0);
     const chunkIndex = dv.getUint16(4);
     const totalChunks = dv.getUint16(6);
     const flags = dv.getUint8(8);
@@ -63,10 +44,9 @@ export class FrameAssembler {
     const backendTs = dv.getUint32(13);
 
     if (totalChunks === 0 || chunkIndex >= totalChunks) return;
-    if (HEADER_SIZE + payloadSize > buf.byteLength) return; // truncated
+    if (HEADER_SIZE + payloadSize > buf.byteLength) return;
     const payload = new Uint8Array(buf, HEADER_SIZE, payloadSize);
 
-    // Frame already behind us? (retransmit that lost the race)
     if (this.haveDelivered && idDelta(frameId, this.lastDelivered) <= 0) return;
 
     if (this.newestSeen === -1 || idDelta(frameId, this.newestSeen) > 0) {
@@ -86,8 +66,6 @@ export class FrameAssembler {
       this.pending.set(frameId, entry);
     }
     if (entry.chunks[chunkIndex] === undefined) {
-      // Copy out of the message buffer: the payload view aliases the DC
-      // message and we may hold it across messages.
       entry.chunks[chunkIndex] = payload.slice();
       entry.received++;
       entry.bytes += payloadSize;
@@ -102,7 +80,6 @@ export class FrameAssembler {
     this._dropStale();
   }
 
-  /** @param {number} frameId @param {PendingFrame} entry */
   _deliver(frameId, entry) {
     const au = new Uint8Array(entry.bytes);
     let off = 0;
@@ -128,7 +105,6 @@ export class FrameAssembler {
       }
     }
     if (this.pending.size > MAX_PENDING_FRAMES) {
-      // Pathological: shed oldest first.
       const ids = [...this.pending.keys()].sort((a, b) => idDelta(a, b));
       while (ids.length > MAX_PENDING_FRAMES) {
         this.pending.delete(ids.shift());
@@ -140,29 +116,19 @@ export class FrameAssembler {
 }
 
 export class VideoPipeline {
-  /**
-   * @param {HTMLCanvasElement} canvas — will be transferred to the worker
-   * @param {'h264'|'hevc'} codec — expected codec from streamInfo
-   * @param {{
-   *   requestIdr: () => void,
-   *   onStats?: (stats: object) => void,
-   *   onFirstFrame?: () => void,
-   *   onFatal?: (msg: string) => void,
-   * }} cbs
-   */
   constructor(canvas, codec, cbs) {
     this.cbs = cbs;
     this.stopped = false;
     this._lastIdrReq = 0;
+    this._holdback = true;
 
     this.worker = new Worker(new URL('./video-worker.js', import.meta.url), {
       type: 'module',
     });
-    const offscreen = canvas.transferControlToOffscreen();
-    this.worker.postMessage({ type: 'init', canvas: offscreen, codec }, [offscreen]);
+    this.worker.postMessage({ type: 'init', codec });
+    // desynchronized: Chrome gives the canvas a way to the screen of its own, past the page's next refresh. Others ignore it.
+    this.ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 
-    // An uncaught exception in the worker would otherwise be a silent black
-    // screen — surface it.
     this.worker.onerror = (e) => {
       const msg = 'worker uncaught: ' + (e.message || 'unknown') + ' @' + (e.filename || '') + ':' + (e.lineno || 0);
       if (cbs.onLog) cbs.onLog('[video] ' + msg);
@@ -172,6 +138,9 @@ export class VideoPipeline {
     this.worker.onmessage = (e) => {
       const m = e.data;
       switch (m.type) {
+        case 'picture':
+          this._draw(m.frame);
+          break;
         case 'requestIdr':
           this._requestIdr();
           break;
@@ -195,8 +164,9 @@ export class VideoPipeline {
     this.assembler = new FrameAssembler(
       (au, keyframe, backendTs) => {
         if (this.stopped) return;
+        const arrived = performance.timeOrigin + performance.now();
         this.worker.postMessage(
-          { type: 'frame', data: au.buffer, keyframe, backendTs },
+          { type: 'frame', data: au.buffer, keyframe, backendTs, arrived },
           [au.buffer],
         );
       },
@@ -208,7 +178,28 @@ export class VideoPipeline {
     );
   }
 
-  /** Rate-limited IDR request toward the bridge (1/s). */
+  _draw(frame) {
+    let at = 0;
+    if (!document.hidden && !this.stopped) {
+      const { canvas } = this.ctx;
+      const w = frame.displayWidth || frame.codedWidth;
+      const h = frame.displayHeight || frame.codedHeight;
+      try {
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        this.ctx.drawImage(frame, 0, 0, w, h);
+        at = performance.timeOrigin + performance.now();
+      } catch (e) {
+        if (!this._notedDrawError && this.cbs.onLog) this.cbs.onLog('[video] drawImage failed: ' + e);
+        this._notedDrawError = true;
+      }
+    }
+    frame.close();
+    this.worker.postMessage({ type: 'drawn', at });
+  }
+
   _requestIdr() {
     const now = performance.now();
     if (now - this._lastIdrReq < 1000) return;
@@ -216,15 +207,16 @@ export class VideoPipeline {
     this.cbs.requestIdr();
   }
 
-  /** @param {ArrayBuffer} buf — raw video-DC message */
+  setHoldback(on) {
+    if (on === this._holdback) return;
+    this._holdback = on;
+    this.worker.postMessage({ type: 'holdback', on });
+  }
+
   pushFragment(buf) {
     if (!this.stopped) this.assembler.push(buf);
   }
 
-  /**
-   * The transport was swapped mid-session: frameIds restart from 0, so the
-   * assembler's "behind lastDelivered" duplicate filter must be cleared.
-   */
   resetStream() {
     this.assembler.reset();
   }
@@ -233,8 +225,7 @@ export class VideoPipeline {
     this.stopped = true;
     try {
       this.worker.postMessage({ type: 'stop' });
-    } catch (e) { /* worker gone */ }
-    // Give the worker a beat to close the decoder before hard-terminating.
+    } catch (e) { }
     const w = this.worker;
     setTimeout(() => w.terminate(), 250);
   }

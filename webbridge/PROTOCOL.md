@@ -28,7 +28,9 @@ must build the WS URL by substituting the port segment in its own URL
   "psnAccountId": base64 string }` → `200 { "nickname" }` on success,
   `4xx/5xx { "error" }` on failure. Blocking (runs chiaki_regist).
 - `GET /api/config` → sanitized config (no keys), includes
-  `{ "psnAccountIdSet": bool, "consoles": [...] }`
+  `{ "psnAccountIdSet": bool, "consoles": [...] }`, and with an account ID
+  `"psnAccountTag"` (FNV-1a, 32 bit, of its 8 bytes, 8 hex digits): it tells
+  which of the console's users player 1 is, without giving the ID away
 
 ## Signaling (WebSocket, JSON text messages)
 
@@ -49,7 +51,7 @@ Client connects, then:
    CHIAKI_TURN_KEY_ID/CHIAKI_TURN_API_TOKEN;
    sent before the offer so the browser can construct its pc with them)
 3. bridge → `{ "type": "streamInfo", "codec": "h264"|"hevc",
-   "width", "height", "fps" }`
+   "width", "height", "fps", "pad": true }`; `pad`: the channel "pad" is there
 4. bridge → `{ "type": "offer", "sdp" }` (webrtc only; bridge is always the
    offerer; all media/channels are in this offer)
 5. client → `{ "type": "answer", "sdp" }` (webrtc only)
@@ -90,6 +92,14 @@ offer per session: a media line added in the answer does not lead to another.
   console requires). Enable/disable via `{"t":"micOn"}` / `{"t":"micOff"}`
   on the input DC — the bridge sends `connect_microphone` on first enable
   and mute/unmute toggles after.
+- **DataChannel "pad"** (browser → bridge): `negotiated: true, id: 6,
+  ordered: false, maxRetransmits: 0`. Text: `<n> <json>`, the JSON of a
+  controller state (`cs`, below) and its number, 1 for the first of a connection
+  and one more for each after it, repeats too. On "input" a lost packet holds
+  up every state behind it for at least a round trip. Here nothing waits, and
+  the bridge drops what is malformed or not newer than the newest so far, so
+  the page has to repeat itself. It uses the channel when `streamInfo` says
+  `pad: true` and it is open, else "input"; all else stays on "input".
 
 The frontend must create the same negotiated channels with identical ids and
 reliability settings.
@@ -137,6 +147,22 @@ Slow lines: with more than 256 KB waiting in the bridge, frames are skipped
 until that has drained and a new keyframe came. A skipped frame gets no
 frameId, so there is no gap.
 
+In one go: by itself SCTP sends 10 packets, waits for the answer, and halves its
+window with every lost packet. A frame is 50 to 100 packets, so that is two or
+three round trips, and many more on a line that loses some. The bridge takes the
+limit of 10 away and never lets the window get below what the game sends in
+100 ms (its bitrate, set before the connection is made). When more than 1 of 16
+packets gets lost, this least window is halved, and grows back while that is
+over: soon after a bad moment of the line, but slowly while packets wait on it
+(a round trip 15 ms longer than the shortest one). Then the line itself is too
+slow, and at once the same would happen again; frames are skipped instead of
+lost on the way. After a timeout SCTP repeats one packet and waits; that packet
+asks for its answer at once (RFC 7053) and comes every 400 ms at most, so the
+picture is back that soon after a line that stood still. A dead line is given up
+after 20 s, however often one message was repeated until then. All of it needs
+`libdatachannel-window.patch` (README.md); without it the bridge runs with the
+library's limits and its log says so.
+
 Loss handling: if the frontend observes a frameId gap or a decode error, it
 sends `{ "t": "idr" }` on the input DC; the bridge answers by failing the next
 video sample callback once, which makes the console send a recovery keyframe.
@@ -157,7 +183,8 @@ Browser → bridge:
   TOUCHPAD 1<<14, PS 1<<15. (L2/R2 are the analog fields.)
 - Motion (optional): `{ "t": "mo", "gx","gy","gz","ax","ay","az",
   "ox","oy","oz","ow" }` (gyro rad/s, accel g, orientation quaternion)
-- `{ "t": "idr" }` — request recovery keyframe
+- `{ "t": "idr" }` — request recovery keyframe; the console is asked with the
+  next frame, as it cannot be before the first one
 - `{ "t": "pin", "pin": "1234" }` — login PIN reply
 
 Bridge → browser:
@@ -186,8 +213,9 @@ the contract as follows:
   accept only 1/true/yes/on or 0/false/no/off; any other value stops the
   bridge from starting.
 - `CHIAKI_WEB_TOKEN` (at least 32 characters, only `A-Z a-z 0-9 - _`) is
-  required. `start` must carry `"token"`, and also `"ticket"`, a one-time
-  Ed25519 ticket from the gateway (next item). Tickets are off only when
+  required. `start` (and `join`, below) must carry `"token"`, and also
+  `"ticket"`, a one-time Ed25519 ticket from the gateway (next item). Tickets
+  are off only when
   `CHIAKI_TICKET_PUBKEY` is unset or empty and `CHIAKI_DEV_NO_TICKETS` is
   on (LAN tests only); otherwise, with no key, the bridge does not start.
   A missing or wrong token or ticket gets the reply
@@ -270,17 +298,50 @@ the contract as follows:
     without a word, sending stops after about a minute.
   - The player comes first: frames are only copied on the console's thread, and
     dropped (up to the next keyframe) if they cannot be sent.
+- Players 2 to 4: a signaling socket can take a seat in the running game with
+  `join` instead of `start`:
+  `{ "type": "join", "token", "ticket", "seat": 2|3|4, "iceServers": [...],
+  "direct": bool }`. `token`, `ticket`, `iceServers` and `direct` are as in
+  `start`; a ticket is used up here too, whatever comes of it.
+  - Refused with `quit` and `"error": true`: `unauthorized`, `no such seat`,
+    `no game`, `seat taken`, and `busy` for a socket that plays already, which
+    goes on playing.
+  - Then the messages are those of `start` (`iceServers`, `streamInfo` of the
+    running game, `buttons`, `status`, `offer`, candidates), and the
+    PeerConnection has the same layout: player 1's page works as it is. The
+    picture starts with the next keyframe.
+  - Nothing of a seat reaches the console. A `cs` on "input" or "pad" comes out of
+    its signaling socket as `{ "type": "pad", "state": { "t": "cs", ... } }`,
+    with the page's fields and values as they are: whoever reads it has to check
+    them, lock buttons and let go when no more come. `idr` asks for a keyframe.
+    Everything else is dropped, as are messages over 1 KiB, malformed ones and
+    floods (each seat has the limit of player 1 for itself).
+  - Keyframes for seats (an `idr`, or frames that were skipped) are asked for
+    with the next frame, at most once a second for all seats together, and
+    discard no frames.
+  - `buttons` comes at the start and on every change, never with PS. Rumble,
+    haptics, triggers, light bar and nickname are for player 1 only.
+  - A seat ends by itself with `stop` (`quit "stopped"`), when its socket closes,
+    or as soon as its PeerConnection has failed or closed (`quit "peer connection
+    closed"`, without player 1's 8 s). It is always WebRTC, so `switchTransport`
+    ends it too (`quit "ws transport disabled"`). Its number is free at once.
+  - Player 1's game ends all seats, whatever the reason: `{ "type": "quit",
+    "reason": "game over", "error": false }`, before the console's goodbye. Their
+    connections close after it; `POST /api/stop` answers when that is done.
+  - A slow seat holds nobody up: like player 1's, its frames wait in a queue of
+    its own and are skipped when its line does not carry them.
+- Up to 8 signaling sockets at a time.
 - bridge → `{ "type": "buttons", "allowed": u32 }` on the signaling socket,
   after `streamInfo` and on every change: the buttons that work now, as the
   bits of `b` above plus L2 1<<16 and R2 1<<17, so the page can say which
   ones are off.
-- Input DC, enforced by the bridge: blocked buttons and unknown bits are
+- Input and pad DC, enforced by the bridge: blocked buttons and unknown bits are
   dropped. Values are clamped. Messages over 1 KiB, malformed messages
-  and floods (more than 300 msgs/s, burst 60) are dropped, and `idr` is
-  limited to one every 500 ms. With no `cs` for `CHIAKI_DEADMAN_MS`
-  (default 300 ms) the controller goes back to neutral, so clients must
-  keep re-sending state: every 50 ms while anything is held, as the stock
-  client does (200 ms when idle).
+  and floods (more than 400 msgs/s, burst 250: a line that stood still brings
+  them all at once, the newest last) are dropped, and `idr` is limited to one
+  every 500 ms. With no `cs` for `CHIAKI_DEADMAN_MS` (default 300 ms) the
+  controller goes back to neutral, so clients must keep re-sending state: every
+  50 ms while anything is held, as the stock client does (200 ms when idle).
 - No microphone: `micOn`/`micOff` and mic PCM (DC "mic", ws channel 0x03)
   are discarded, and the page does not create that channel.
 - No other DataChannels: the bridge closes any channel the browser opens,

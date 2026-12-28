@@ -11,7 +11,8 @@ const canPlay = typeof VideoDecoder !== 'undefined' && typeof RTCPeerConnection 
 
 // The bridge page wrote these for a site without a line.
 SCREENS.loggedOut.meta = "We use your Discord name and picture to show who's playing, and your ID and role in our server to know who can play.";
-SCREENS.ready.body = 'One person plays at a time. When someone is waiting, a turn lasts {minutes} minutes.';
+SCREENS.ready.body = '{how}. When someone is waiting, a turn lasts {minutes} minutes.';
+SCREENS.inUse.body = "{how}. This page updates by itself when it's free.";
 SCREENS.closed.body = 'The owner has closed it, or the link to the console is away for a moment.';
 SCREENS.noRole.body = 'The owner can see your name here and let you in. Keep this page open, it goes on by itself. '
   + 'If you just got the role, or were in a moment ago, press Check again.';
@@ -27,13 +28,13 @@ Object.assign(SCREENS, {
   elsewhere: {
     icon: 'info',
     title: "You're playing in another tab",
-    body: 'This page updates by itself when that session ends.',
+    body: 'This page updates by itself when that session ends. Ending it there ends the game for {all}.',
     actions: [['leave', 'End it there', '']],
   },
   idle: {
     icon: 'clock',
     title: 'Are you still there?',
-    body: 'Nobody touched the controls for 5 minutes, so your turn ended.',
+    body: 'Nobody touched the controls for 5 minutes, so {over}.',
     actions: [['lobby', 'Back to lobby', 'primary']],
   },
   offline: {
@@ -41,7 +42,73 @@ Object.assign(SCREENS, {
     title: 'No connection',
     body: "We can't reach the site. Check your internet. This page tries again by itself.",
   },
+  noUser: {
+    icon: 'warning',
+    title: 'The PS5 needs one more user',
+    body: 'Everybody who plays needs a user of their own there. Ask the owner to sign one in before the next game starts.',
+    actions: [['lobby', 'Back to lobby', 'primary']],
+  },
+  noHelper: {
+    icon: 'warning',
+    title: "The PS5 didn't let your controller in",
+    body: "Ask the owner to check PS5 Upload's helper on the PS5, then try again.",
+    retry: true,
+  },
+  notYet: {
+    icon: 'clock',
+    title: "The PS5 isn't ready for you yet",
+    body: 'It needs about a minute after it wakes up. Wait a little, then try again.',
+    retry: true,
+  },
+  farAway: {
+    icon: 'warning',
+    title: 'Only one can play right now',
+    body: "The computer that runs the stream isn't in the PS5's network. Ask the owner to use one that is.",
+    actions: [['lobby', 'Back to lobby', 'primary']],
+  },
+  padLost: {
+    icon: 'warning',
+    title: 'The PS5 lost your controller',
+    body: 'The one in your hands is fine. Try again, and tell the owner if it keeps happening.',
+    retry: true,
+  },
+  noGame: {
+    icon: 'info',
+    title: 'That game is over',
+    body: 'It ended before you were in. Wait in the lobby for the next one.',
+    actions: [['lobby', 'Back to lobby', 'primary']],
+  },
+  gameOver: {
+    icon: 'check',
+    title: 'The game is over',
+    body: "Player 1's game ended, and with it everybody else's.",
+    actions: [['lobby', 'Back to lobby', 'primary']],
+  },
+  noHours: {
+    icon: 'clock',
+    title: 'The free hours are used up',
+    body: 'Playing together works again next month. Until then you can still take a turn.',
+    actions: [['lobby', 'Back to lobby', 'primary']],
+  },
+  leftGame: {
+    icon: 'check',
+    title: 'You left the game',
+    body: 'The others play on. You can join again from the lobby.',
+    actions: [['lobby', 'Back to lobby', 'primary']],
+  },
 });
+/** Why the game ends for player 2, 3 or 4 only. The other reasons are the same as for player 1. */
+export const SEAT_OVER = {
+  'no user': 'noUser',
+  'no controller': 'noHelper',
+  'not yet': 'notYet',
+  'no console': 'farAway',
+  'controller lost': 'padLost',
+  'no game': 'noGame',
+  'game over': 'gameOver',
+  'no hours left': 'noHours',
+  stopped: 'leftGame',
+};
 if (!canPlay) {
   SCREENS.ready.actions = [];
   SCREENS.yourTurn.actions.shift();
@@ -51,6 +118,17 @@ export function avatar({ name, avatar: picture }) {
   const node = h('span', { class: 'avatar', 'aria-hidden': 'true' }, [...name][0].toUpperCase());
   const img = picture && h('img', { src: 'api/avatar?of=' + picture, alt: '', onload: () => node.replaceChildren(img) });
   return node;
+}
+
+export const person = (who, text, small) => h('span', { class: 'person' }, avatar(who),
+  h('span', {}, h('span', { class: 'who' }, text), small && h('span', { class: 'help who' }, small)));
+
+/** Replaces the content only when it says something else, so nothing flickers and the focus stays. @returns {boolean} replaced */
+export function fill(node, key, make) {
+  if (node.dataset.key === key) return false;
+  node.dataset.key = key;
+  node.replaceChildren(...make());
+  return true;
 }
 
 const clocks = new Map();
@@ -86,6 +164,23 @@ export function offerClock(state) {
   $('page-state').append(clock(node, () => shortLeft(state.offerEndsAt)));
 }
 
+const others = h('div', { class: 'others', role: 'status' });
+const joinButton = button('', 'primary', null, 'gamepad');
+const joinRow = h('div', { class: 'joining' }, others, joinButton);
+
+export const playerText = ({ seat, name }) => `Player ${seat}: ${name}`;
+const canJoin = (state) => canPlay && !!state.join;
+
+function drawJoin(state) {
+  const { seats, join } = state;
+  fill(others, JSON.stringify(seats), () => seats.map((one) => person(one, playerText(one))));
+  const focused = document.activeElement === joinButton;
+  if (join) joinButton.lastChild.data = `Join as player ${join}`;
+  joinButton.hidden = !canJoin(state);
+  joinRow.hidden = joinButton.hidden && !seats.length;
+  if (focused && joinButton.hidden) $('page-state').querySelector('h1').focus({ preventScroll: true });
+}
+
 const ORDINAL = { 2: '2nd', 3: '3rd' };
 const placeText = (place) => (place === 1 ? "You're next in line" : `You're ${ORDINAL[place] || place + 'th'} in line`);
 export const waitingText = (n) => (n === 1 ? '1 person is waiting.' : `${n} people are waiting.`);
@@ -104,7 +199,7 @@ function drawLine(state) {
   const text = place ? placeText(place) + '. Keep this page open.' : state.waiting ? waitingText(state.waiting) : 'Nobody else is waiting.';
   if (lineText.textContent !== text) lineText.textContent = text; // only a change is read out
   lineButton.lastChild.data = place ? 'Leave the line' : 'Join the line';
-  lineButton.className = place ? 'btn' : 'btn primary';
+  lineButton.className = place || canJoin(state) ? 'btn' : 'btn primary';
   if (place) document.title = `${placeText(place)} · ${BRAND_NAME}`;
 }
 
@@ -123,12 +218,14 @@ export function chime() {
   });
 }
 
-function pageFor({ open, minutes, playing, mine }) {
+function pageFor({ open, minutes, players, playing, mine, seat, seats }) {
   if (!open) return ['closed'];
-  if (mine && mine.play && !mine.here) return ['elsewhere'];
+  if ([mine, seat].some((my) => my?.play && !my.here)) return ['elsewhere', mine && seats.length ? { all: 'everybody' } : {}];
   if (mine && !mine.play) return ['yourTurn'];
-  if (mine || !playing) return ['ready', { minutes }];
-  return [playing.seconds === null ? 'turnOf' : 'inUse', { name: playing.name, avatar: playing.avatar }];
+  const together = players > 1;
+  const how = together ? `Up to ${players} people play together` : 'One person plays at a time';
+  if (mine || !playing) return ['ready', together ? { how: how + '. Whoever starts is player 1, then the others can join' } : { how, minutes }];
+  return [playing.seconds === null ? 'turnOf' : 'inUse', { how, name: playing.name, avatar: playing.avatar }];
 }
 
 const oldBrowser = () => {
@@ -149,15 +246,16 @@ export function drawLobby(state, on, fresh) {
   const hasLine = name === 'inUse' || name === 'turnOf';
   if (fresh || now !== shown) {
     shown = now;
-    const focused = [line, watchRow].some((row) => row.contains(document.activeElement)) && document.activeElement;
+    const focused = [line, watchRow, joinRow].some((row) => row.contains(document.activeElement)) && document.activeElement;
     showScreen(name, { values, on });
     const under = $('page-state').querySelector('[role="status"]');
     if (hasLine) {
       $('page-state').querySelector(':scope > .icon').replaceWith(avatar(values));
-      under.after(watchRow, line);
+      joinButton.onclick = on.join;
+      under.after(joinRow, watchRow, line);
     }
     if (hasLine && focused) focused.focus();
-    if (!canPlay && ['ready', 'yourTurn'].includes(name)) under.after(oldBrowser());
+    if (!canPlay && (['ready', 'yourTurn'].includes(name) || (hasLine && state.players > 1))) under.after(oldBrowser());
     if (name === 'yourTurn') document.title = `It's your turn · ${BRAND_NAME}`;
   }
   for (const old of $('page-state').querySelectorAll(':scope > .mono')) old.remove();
@@ -165,6 +263,9 @@ export function drawLobby(state, on, fresh) {
   if (name === 'inUse') {
     $('page-state').append(clock(h('p', { class: 'help mono' }), () => 'Playing for ' + mmss(secondsSince(state.startedAt))));
   }
-  if (hasLine) drawLine(state);
+  if (hasLine) {
+    drawJoin(state);
+    drawLine(state);
+  }
   drawWatch(hasLine || name === 'ready' ? state : null);
 }

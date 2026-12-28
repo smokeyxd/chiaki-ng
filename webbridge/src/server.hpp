@@ -45,9 +45,15 @@ public:
 	void stop();
 
 private:
-	// One active streaming client and its session. The transport can be
-	// swapped mid-session (WebRTC -> WebSocket fallback) without touching
-	// the source; senders go through get_transport().
+	// Player 2, 3 or 4: a connection of its own to the running game. What it
+	// sends goes back on its socket, never to the console.
+	struct Seat
+	{
+		int number;
+		std::shared_ptr<rtc::WebSocket> ws;
+		std::shared_ptr<Transport> transport;
+	};
+
 	struct Stream
 	{
 		std::shared_ptr<rtc::WebSocket> ws;
@@ -61,7 +67,6 @@ private:
 		std::mutex transport_mutex;
 		std::shared_ptr<Transport> transport;
 
-		// audio params cached so a swapped-in transport can be primed
 		std::mutex audio_mutex;
 		unsigned audio_rate = 0, audio_channels = 0, audio_spf = 0;
 
@@ -71,6 +76,13 @@ private:
 		std::shared_ptr<Broadcast> broadcast;
 		bool ended = false;
 		bool hevc = false;
+
+		nlohmann::json info;
+
+		// Players 2 to 4. The media threads take this mutex too for every frame.
+		std::mutex seats_mutex;
+		std::vector<std::shared_ptr<Seat>> seats;
+		bool seats_ended = false; // no new seat after this
 
 		std::shared_ptr<Transport> get_transport()
 		{
@@ -88,6 +100,18 @@ private:
 			return true;
 		}
 
+		template<typename F> void for_seats(F f)
+		{
+			std::lock_guard<std::mutex> lock(seats_mutex);
+			for(const auto &seat : seats)
+				f(*seat);
+		}
+
+		std::shared_ptr<Seat> find_seat(const std::shared_ptr<rtc::WebSocket> &seat_ws);
+		// Why not, or null when it is in.
+		const char *add_seat(const std::shared_ptr<Seat> &seat);
+		void end_seat(const std::shared_ptr<Seat> &seat, const std::string &reason, bool error);
+
 		void end();
 	};
 
@@ -98,12 +122,13 @@ private:
 	void handle_ws_message(std::shared_ptr<rtc::WebSocket> ws, const std::string &msg);
 	void handle_ws_binary(std::shared_ptr<rtc::WebSocket> ws, const uint8_t *data, size_t size);
 	void start_stream(std::shared_ptr<rtc::WebSocket> ws, const nlohmann::json &msg);
+	void join_stream(std::shared_ptr<rtc::WebSocket> ws, const nlohmann::json &msg);
 	void switch_transport(std::shared_ptr<rtc::WebSocket> ws, const nlohmann::json &msg);
 	void stop_stream(const std::shared_ptr<rtc::WebSocket> &ws, const std::string &reason, bool error, bool notify);
 	// Both: stream_mutex held.
 	uint32_t allowed_buttons(const Stream &s) const;
 	nlohmann::json buttons_state() const;
-	void send_allowed_buttons(const Stream &s); // without stream_mutex
+	void send_allowed_buttons(Stream &s); // without stream_mutex
 
 	Transport::Callbacks make_transport_callbacks(const std::shared_ptr<rtc::WebSocket> &ws,
 			const std::weak_ptr<Stream> &weak_stream, bool webrtc);
@@ -123,15 +148,13 @@ private:
 	std::thread http_thread;
 	std::unique_ptr<rtc::WebSocketServer> ws_server;
 
-	std::mutex buttons_mutex; // orders the "buttons" messages; taken before stream_mutex
+	std::mutex buttons_mutex; // orders the "buttons" messages; taken before stream_mutex and seats_mutex
 	std::mutex stream_mutex;
-	std::shared_ptr<Stream> stream; // null when idle
+	std::shared_ptr<Stream> stream;
 	uint32_t blocked_buttons = kBlockedByDefault;
 	// Starts anywhere, so an id from before a restart does not match again.
 	uint64_t last_stream_id = (uint64_t)std::random_device{}() << 16;
 
-	// keep connected signaling clients alive (rtc::WebSocketServer hands out
-	// shared_ptrs but does not retain them)
 	std::mutex clients_mutex;
 	std::vector<std::shared_ptr<rtc::WebSocket>> clients;
 	size_t allowed_clients = 0;

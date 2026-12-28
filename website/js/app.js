@@ -11,7 +11,7 @@ import { enterFullscreen } from './menu.js';
 import { startOwner } from './owner.js';
 import { screenFor, showScreen } from './screens.js';
 import { Session } from './session.js';
-import { avatar, chime, drawLobby, offerClock, setLine, withTimes } from './lobby.js';
+import { avatar, chime, drawLobby, offerClock, SEAT_OVER, setLine, withTimes } from './lobby.js';
 import { drawSite } from './site.js';
 import { endTurn, setTurn, startTurn } from './turn.js';
 import { drawWatch } from './watch.js';
@@ -37,6 +37,7 @@ const on = {
     else if (allowed === false) toast("You're still not on the list.");
   },
   play,
+  join: () => play(true),
   leave: () => setLine(false),
 };
 
@@ -180,7 +181,7 @@ setInterval(async () => {
   if (!me || me.allowed) start();
 }, ASK_MS);
 
-async function play() {
+async function play(join = false) {
   if (session || cancelPad) return;
   enterFullscreen().catch(() => {}); // first, while this still is a click; not waited for, it may never be answered
   view = 'own';
@@ -199,15 +200,19 @@ async function play() {
       toast(reason.slice(REFUSED.length), 'error');
     } else if (kind === 'left') {
       // Cancelled before the picture, with somebody waiting: the turn stays for a minute.
-      if (played || !state?.waiting) setLine(false);
-      if (idle) showScreen('idle', { on: { lobby: home } });
+      if (!join && (played || !state?.waiting)) setLine(false);
+      if (idle) showScreen('idle', { values: { over: join ? 'you left the game' : 'your turn ended' }, on: { lobby: home } });
       else home();
       if (played && !idle) toast('You left the session.');
     } else {
-      const name = kind || screenFor(reason, played);
-      showScreen(name, { raw: ['ended', 'stopped'].includes(name) ? undefined : reason, on: { retry: play, lobby: home } });
+      const name = kind || (join && SEAT_OVER[reason]) || screenFor(reason, played);
+      const fine = ['ended', 'stopped', 'noGame', 'gameOver', 'noHours', 'leftGame'].includes(name);
+      showScreen(name, { raw: fine ? undefined : reason, on: { retry: () => play(join), lobby: home } });
     }
   });
+  session.signaling.join = join;
+  $('play').classList.toggle('along', join); // owner.js asks about PS then: only player 1's page hears of it by itself
+  session.leaving = () => (join ? 'Leave? The others play on.' : state?.seats?.length ? 'Leave? The game ends for everybody.' : 'Leave? Your turn ends.');
   startTurn(session, () => {
     idle = true;
     session.leave();
@@ -251,12 +256,12 @@ function waitForPad() {
 
 // What the bridge page says is about the bridge. The site and the home agent (it keeps the bridge's log) add their part.
 PRIVACY_NOTE.unshift(
-  'This site keeps a log of sign-ins, guests, direct connections, turns, watching and refused requests for 30 days: the time, your Discord name and ID, '
+  'This site keeps a log of sign-ins, guests, direct connections, turns, playing along, watching and refused requests for 30 days: the time, your Discord name and ID, '
     + 'and your internet address in a scrambled form.',
-  "While you're signed in, the owner sees your Discord name and picture. While it's your turn, the others on the list see them too. "
+  "While you're signed in, the owner sees your Discord name and picture. While it's your turn or you play along, the others on the list see them too. "
     + 'If the owner lets you in as a guest, this site keeps your name and ID until your time is over or the owner removes you.',
   'This site and the stream go through Cloudflare, which sees your internet address. '
-    + 'The picture, the sound and your button presses pass through it encrypted.',
+    + 'The picture, the sound and your button presses pass through it encrypted, whether you play alone or along with others.',
   "If the owner sets you to a direct connection, the stream goes straight between you and the owner's computer, "
     + 'and this site keeps your name and ID until the owner turns that off.',
   'Friends can watch a running game. Its picture and sound then also go to Cloudflare, which passes them on to whoever watches. '

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "inputbudget.hpp"
 #include "source.hpp"
 
 #include <chiaki/session.h>
@@ -15,8 +16,6 @@
 #include <mutex>
 #include <thread>
 
-// Runs a real Remote Play session against a registered console and adapts
-// libchiaki's callbacks to the SourceSink interface.
 class ChiakiSource : public Source
 {
 public:
@@ -27,8 +26,9 @@ public:
 	bool start(SourceSink sink, std::string &error) override;
 	void stop() override;
 	void request_idr() override;
-	void request_idr_locked() override;
+	void request_idr_later() override;
 	void request_idr_for_viewers() override;
+	void request_idr_for_seats() override;
 	void handle_input(const std::string &json) override;
 	void set_allowed_buttons(uint32_t mask) override;
 
@@ -37,6 +37,7 @@ public:
 private:
 	using Clock = std::chrono::steady_clock;
 
+	void request_idr_unseen(const char *who);
 	static bool video_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
 	static void audio_header_cb(ChiakiAudioHeader *header, void *user);
 	static void audio_frame_cb(uint8_t *buf, size_t buf_size, void *user);
@@ -61,8 +62,6 @@ private:
 	ChiakiAudioSink haptics_sink{};
 	bool session_inited = false;
 	std::atomic<bool> started{false};
-	// cached SPS/PPS(/VPS) with start codes; written and read only on the
-	// video callback thread
 	std::vector<uint8_t> param_sets;
 
 	SourceSink sink;
@@ -75,16 +74,19 @@ private:
 	ChiakiControllerState controller_state{};
 	Clock::time_point last_controller_input{};
 	bool neutral = true;
-	double bucket_tokens = 0;
-	Clock::time_point bucket_last{};
+	InputBudget input_budget;
 	Clock::time_point last_idr_request{};
-	Clock::time_point last_viewer_idr_request{};
 	Clock::time_point drop_log_at{};
 	unsigned dropped_since_log = 0;
 	Clock::time_point block_log_at{};
 	unsigned blocked_since_log = 0;
 	uint32_t blocked_bits_since_log = 0;
 	Clock::time_point deadman_log_at{};
+
+	// Notes for video_cb, see request_idr_later().
+	std::atomic<bool> player_wants_idr{false}, viewers_want_idr{false}, seats_want_idr{false};
+	Clock::time_point last_viewer_idr_request{};
+	Clock::time_point last_seat_idr_request{};
 
 	std::thread deadman_thread;
 	std::mutex deadman_mutex;

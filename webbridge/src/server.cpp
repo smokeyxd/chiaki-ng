@@ -3,6 +3,7 @@
 #include "server.hpp"
 #include "chiakisource.hpp"
 #include "envflag.hpp"
+#include "inputbudget.hpp"
 #ifdef CHIAKI_WEBBRIDGE_DEMO
 #include "demosource.hpp"
 #endif
@@ -30,15 +31,14 @@
 #include <cstring>
 #include <ctime>
 
-#ifndef _WIN32
-#include <dlfcn.h>
-#endif
-
 using nlohmann::json;
 
 static const char *BRIDGE_VERSION = "0.1.0";
 
-static constexpr size_t kMaxSignalingClients = 4;
+// Only the home agent should hold signaling sockets, one for each player; a few
+// spare slots cover reconnects and the stock frontend during LAN tests. Counts
+// accepted sockets only (see on_ws_client).
+static constexpr size_t kMaxSignalingClients = 8;
 static constexpr size_t kMaxSignalingSockets = 64;
 static constexpr size_t kMaxSignalingMessageBytes = 64 * 1024;
 
@@ -141,11 +141,6 @@ static bool reject_unauthorized(const httplib::Request &req, httplib::Response &
 	return true;
 }
 
-// Mint short-lived STUN/TURN credentials from Cloudflare's TURN service
-// (CHIAKI_TURN_KEY_ID / CHIAKI_TURN_API_TOKEN in the environment / .env).
-// Returns the ready-to-use RTCPeerConnection iceServers array — cached until
-// shortly before the credentials expire. Empty array when unconfigured or the
-// API is unreachable (WebRTC then runs STUN-only, as before).
 static json fetch_turn_ice_servers()
 {
 	const char *key_id = std::getenv("CHIAKI_TURN_KEY_ID");
@@ -172,7 +167,7 @@ static json fetch_turn_ice_servers()
 	{
 		CHIAKI_LOGW(bridge_log(), "webbridge: TURN credential fetch failed (%s)",
 				res ? std::to_string(res->status).c_str() : "unreachable");
-		return cached; // possibly stale-but-valid, else empty
+		return cached;
 	}
 	json j = json::parse(res->body, nullptr, false);
 	if(!j.is_object() || !j.contains("iceServers"))
@@ -181,10 +176,10 @@ static json fetch_turn_ice_servers()
 		return cached;
 	}
 	json servers = j["iceServers"];
-	if(servers.is_object()) // older API shape: single object
+	if(servers.is_object())
 		servers = json::array({servers});
 	cached = servers;
-	cached_until = now + ttl - 300; // refresh well before expiry
+	cached_until = now + ttl - 300;
 	CHIAKI_LOGI(bridge_log(), "webbridge: minted TURN credentials (ttl %d s)", ttl);
 	return cached;
 }
@@ -268,13 +263,7 @@ bool BridgeServer::reject_by_gate(const httplib::Request &req, httplib::Response
 // Only one built with libdatachannel-libnice.patch has this name in it.
 static bool relay_only_is_strict()
 {
-	const char *name = "rtcStrictRelayPolicy";
-#ifdef _WIN32
-	const HMODULE lib = GetModuleHandleA("libdatachannel.dll");
-	return lib && GetProcAddress(lib, name);
-#else
-	return dlsym(RTLD_DEFAULT, name) != nullptr;
-#endif
+	return library_function("rtcStrictRelayPolicy") != nullptr;
 }
 
 bool BridgeServer::start()
@@ -373,8 +362,6 @@ bool BridgeServer::start()
 		for(const auto &origin : split_list(extra))
 			allowed_origins.push_back(origin);
 
-	// best-effort; REST still works without it. Registered consoles get
-	// direct unicast pings in case broadcast doesn't reach them.
 	{
 		std::vector<std::string> unicast;
 		std::lock_guard<std::mutex> lock(config.mutex);
@@ -383,7 +370,6 @@ bool BridgeServer::start()
 		discovery.start(unicast);
 	}
 
-	// --- signaling WebSocket
 	try
 	{
 		rtc::WebSocketServerConfiguration wscfg;
@@ -399,7 +385,6 @@ bool BridgeServer::start()
 		return false;
 	}
 
-	// --- HTTP: static frontend + REST
 	http = std::make_unique<httplib::Server>();
 	http->set_payload_max_length(32 * 1024);
 	http->set_keep_alive_max_count(1);
@@ -749,10 +734,20 @@ void BridgeServer::handle_watch(const httplib::Request &req, httplib::Response &
 
 void BridgeServer::Stream::end()
 {
+	std::vector<std::shared_ptr<Seat>> left;
+	{
+		std::lock_guard<std::mutex> lock(seats_mutex);
+		seats_ended = true;
+		left.swap(seats);
+	}
+	for(const auto &seat : left)
+		ws_send_json(seat->ws, {{"type", "quit"}, {"reason", "game over"}, {"error", false}});
 	if(source)
 		source->stop();
 	if(auto t = get_transport())
 		t->close();
+	for(const auto &seat : left)
+		seat->transport->close();
 	std::shared_ptr<Broadcast> b;
 	{
 		std::lock_guard<std::mutex> lock(broadcast_mutex);
@@ -761,6 +756,47 @@ void BridgeServer::Stream::end()
 	}
 	if(b)
 		b->close();
+}
+
+std::shared_ptr<BridgeServer::Seat> BridgeServer::Stream::find_seat(const std::shared_ptr<rtc::WebSocket> &seat_ws)
+{
+	std::lock_guard<std::mutex> lock(seats_mutex);
+	for(const auto &seat : seats)
+		if(seat->ws == seat_ws)
+			return seat;
+	return nullptr;
+}
+
+const char *BridgeServer::Stream::add_seat(const std::shared_ptr<Seat> &seat)
+{
+	std::lock_guard<std::mutex> lock(seats_mutex);
+	if(seats_ended)
+		return "no game";
+	for(const auto &other : seats)
+		if(other->number == seat->number)
+			return "seat taken";
+	{
+		std::lock_guard<std::mutex> alock(audio_mutex);
+		if(audio_rate)
+			seat->transport->set_audio_params(audio_rate, audio_channels, audio_spf);
+	}
+	seats.push_back(seat);
+	return nullptr;
+}
+
+void BridgeServer::Stream::end_seat(const std::shared_ptr<Seat> &seat, const std::string &reason, bool error)
+{
+	{
+		std::lock_guard<std::mutex> lock(seats_mutex);
+		const auto it = std::find(seats.begin(), seats.end(), seat);
+		if(it == seats.end())
+			return;
+		seats.erase(it);
+	}
+	CHIAKI_LOGI(bridge_log(), "webbridge: player %d is gone: %s", seat->number, reason.c_str());
+	ws_send_json(seat->ws, {{"type", "quit"}, {"reason", reason}, {"error", error}});
+	// close() can block on pc teardown; this may be a libdatachannel callback thread
+	std::thread([seat]() { seat->transport->close(); }).detach();
 }
 
 uint32_t BridgeServer::allowed_buttons(const Stream &s) const
@@ -780,10 +816,10 @@ json BridgeServer::buttons_state() const
 	};
 }
 
-// Tells the page which buttons work. Never with stream_mutex held: if the socket
+// Tells the pages which buttons work. Never with stream_mutex held: if the socket
 // is closing, sending waits for a lock that libdatachannel holds while it runs
 // our onClosed, and that one waits for stream_mutex.
-void BridgeServer::send_allowed_buttons(const Stream &s)
+void BridgeServer::send_allowed_buttons(Stream &s)
 {
 	std::lock_guard<std::mutex> order(buttons_mutex); // the last message has the newest state
 	uint32_t allowed;
@@ -792,6 +828,10 @@ void BridgeServer::send_allowed_buttons(const Stream &s)
 		allowed = allowed_buttons(s);
 	}
 	ws_send_json(s.ws, {{"type", "buttons"}, {"allowed", allowed}});
+	std::vector<std::shared_ptr<rtc::WebSocket>> others;
+	s.for_seats([&](const Seat &seat) { others.push_back(seat.ws); });
+	for(const auto &ws : others)
+		ws_send_json(ws, {{"type", "buttons"}, {"allowed", allowed & ~(uint32_t)CHIAKI_CONTROLLER_BUTTON_PS}});
 }
 
 void BridgeServer::on_ws_client(std::shared_ptr<rtc::WebSocket> ws)
@@ -880,7 +920,7 @@ void BridgeServer::on_ws_client(std::shared_ptr<rtc::WebSocket> ws)
 			if(verdict->exchange(kRejected) == kAllowed && allowed_clients > 0)
 				allowed_clients--;
 		}
-		std::shared_ptr<Stream> s;
+		std::shared_ptr<Stream> s, others;
 		{
 			std::lock_guard<std::mutex> lock(stream_mutex);
 			if(stream && stream->ws == ws)
@@ -889,11 +929,15 @@ void BridgeServer::on_ws_client(std::shared_ptr<rtc::WebSocket> ws)
 				s->source->set_allowed_buttons(0); // the teardown takes a moment
 				stream.reset();
 			}
+			else
+				others = stream;
 		}
+		if(others)
+			if(const auto seat = others->find_seat(ws))
+				others->end_seat(seat, "disconnected", false);
 		if(s)
 		{
 			CHIAKI_LOGI(bridge_log(), "webbridge: streaming client disconnected, stopping session");
-			// this is a libdatachannel callback thread; teardown elsewhere
 			std::thread([s]() { s->end(); }).detach();
 		}
 	});
@@ -906,8 +950,6 @@ void BridgeServer::handle_ws_message(std::shared_ptr<rtc::WebSocket> ws, const s
 		return;
 	const std::string type = j.value("type", "");
 
-	// "t"-keyed messages are browser input riding the signaling socket
-	// (ws transport mode) — distinct namespace from "type"-keyed signaling.
 	if(type.empty() && j.contains("t"))
 	{
 		std::shared_ptr<Stream> s;
@@ -920,13 +962,13 @@ void BridgeServer::handle_ws_message(std::shared_ptr<rtc::WebSocket> ws, const s
 		return;
 	}
 
-	if(type == "start")
+	if(type == "start" || type == "join")
 	{
 		auto tok = j.find("token");
 		const std::string given = tok != j.end() && tok->is_string() ? tok->get<std::string>() : std::string();
 		if(!token_equals(given, web_token()))
 		{
-			CHIAKI_LOGW(bridge_log(), "webbridge: rejected unauthorized start");
+			CHIAKI_LOGW(bridge_log(), "webbridge: rejected unauthorized %s", type.c_str());
 			ws_send_json(ws, {{"type", "quit"}, {"reason", "unauthorized"}, {"error", true}});
 			return;
 		}
@@ -938,13 +980,16 @@ void BridgeServer::handle_ws_message(std::shared_ptr<rtc::WebSocket> ws, const s
 			const auto claims = tickets->verify_and_consume(ticket, reason);
 			if(!claims)
 			{
-				CHIAKI_LOGW(bridge_log(), "webbridge: rejected start: ticket %s", reason.c_str());
+				CHIAKI_LOGW(bridge_log(), "webbridge: rejected %s: ticket %s", type.c_str(), reason.c_str());
 				ws_send_json(ws, {{"type", "quit"}, {"reason", "unauthorized"}, {"error", true}});
 				return;
 			}
-			CHIAKI_LOGI(bridge_log(), "webbridge: start authorized by ticket for Discord user %s", claims->sub.c_str());
+			CHIAKI_LOGI(bridge_log(), "webbridge: %s authorized by ticket for Discord user %s", type.c_str(), claims->sub.c_str());
 		}
-		start_stream(ws, j);
+		if(type == "join")
+			join_stream(ws, j);
+		else
+			start_stream(ws, j);
 	}
 	else if(type == "answer" || type == "candidate")
 	{
@@ -954,16 +999,27 @@ void BridgeServer::handle_ws_message(std::shared_ptr<rtc::WebSocket> ws, const s
 			s = stream;
 		}
 		if(s && s->ws == ws)
+		{
 			if(auto t = s->get_transport())
 				t->handle_signal(j);
+		}
+		else if(const auto seat = s ? s->find_seat(ws) : nullptr)
+			seat->transport->handle_signal(j);
 	}
-	else if(type == "switchTransport")
+	else if(type == "switchTransport" || type == "stop")
 	{
-		switch_transport(ws, j);
-	}
-	else if(type == "stop")
-	{
-		stop_stream(ws, "stopped", false, true);
+		std::shared_ptr<Stream> s;
+		{
+			std::lock_guard<std::mutex> lock(stream_mutex);
+			s = stream;
+		}
+		const bool stop = type == "stop";
+		if(const auto seat = s ? s->find_seat(ws) : nullptr)
+			s->end_seat(seat, stop ? "stopped" : "ws transport disabled", !stop);
+		else if(stop)
+			stop_stream(ws, "stopped", false, true);
+		else
+			switch_transport(ws, j);
 	}
 	else if(type == "clientlog")
 	{
@@ -1000,7 +1056,7 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 	if(demo)
 	{
 #ifdef CHIAKI_WEBBRIDGE_DEMO
-		profile.hevc = false; // demo encodes H.264
+		profile.hevc = false;
 		s->source = std::make_shared<DemoSource>(profile);
 #else
 		ws_send_json(ws, {{"type", "quit"}, {"reason", "demo mode is not built in"}, {"error", true}});
@@ -1034,10 +1090,9 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 		ws_send_json(ws, {{"type", "quit"}, {"reason", "ws transport disabled"}, {"error", true}});
 		return;
 	}
+	relay_set_least_window(profile.kbps());
 	if(use_webrtc)
 	{
-		// TURN relay (if configured) as the middle fallback tier: browsers
-		// get the full server list; the Relay filters what libjuice can use.
 		json ice_servers = msg.contains("iceServers") ? msg["iceServers"] : fetch_turn_ice_servers();
 		if(!ice_servers.empty())
 			ws_send_json(ws, {{"type", "iceServers"}, {"iceServers", ice_servers}});
@@ -1057,6 +1112,7 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 		{
 			if(auto t = s->get_transport())
 				t->send_video(buf, size, key);
+			s->for_seats([&](const Seat &seat) { seat.transport->send_video(buf, size, key); });
 			std::lock_guard<std::mutex> lock(s->broadcast_mutex);
 			if(s->broadcast)
 				s->broadcast->send_video(buf, size);
@@ -1073,6 +1129,7 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 			}
 			if(auto t = s->get_transport())
 				t->set_audio_params(rate, ch, spf);
+			s->for_seats([&](const Seat &seat) { seat.transport->set_audio_params(rate, ch, spf); });
 		}
 	};
 	sink.audio_frame = [weak_stream](const uint8_t *buf, size_t size) {
@@ -1080,6 +1137,7 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 		{
 			if(auto t = s->get_transport())
 				t->send_audio(buf, size);
+			s->for_seats([&](const Seat &seat) { seat.transport->send_audio(buf, size); });
 			std::lock_guard<std::mutex> lock(s->broadcast_mutex);
 			if(s->broadcast)
 				s->broadcast->send_audio(buf, size);
@@ -1091,21 +1149,21 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 				t->send_input_json(json_msg);
 	};
 	sink.quit = [this, weak_ws](const std::string &reason, bool error) {
-		// runs on the chiaki session thread; stop_stream joins that thread,
-		// so it must run elsewhere
 		std::thread([this, weak_ws, reason, error]() {
 			if(auto ws = weak_ws.lock())
 				stop_stream(ws, reason, error, true);
 		}).detach();
 	};
 
-	ws_send_json(ws, {
+	s->info = {
 		{"type", "streamInfo"},
 		{"codec", profile.hevc ? "hevc" : "h264"},
 		{"width", profile.width},
 		{"height", profile.height},
 		{"fps", profile.fps},
-	});
+		{"pad", true},
+	};
+	ws_send_json(ws, s->info);
 	ws_send_json(ws, {{"type", "buttons"}, {"allowed", allowed_buttons(*s)}});
 
 	std::string error;
@@ -1115,8 +1173,96 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 		return;
 	}
 	ws_send_json(ws, {{"type", "status"}, {"state", "connecting"}});
-	s->transport->setup(); // webrtc: emits the offer; ws: announces connected
+	s->transport->setup();
 	stream = s;
+}
+
+// {"type":"join","seat":2|3|4}: somebody else plays along in the running game.
+// The page gets the same messages as after "start".
+void BridgeServer::join_stream(std::shared_ptr<rtc::WebSocket> ws, const json &msg)
+{
+	auto refuse = [&ws](const char *reason) {
+		ws_send_json(ws, {{"type", "quit"}, {"reason", reason}, {"error", true}});
+	};
+	const auto n = msg.find("seat");
+	const int64_t number = n != msg.end() && n->is_number_integer() ? n->get<int64_t>() : 0;
+	if(number < 2 || number > 4)
+		return refuse("no such seat");
+	std::shared_ptr<Stream> s;
+	{
+		std::lock_guard<std::mutex> lock(stream_mutex);
+		s = stream;
+	}
+	if(!s)
+		return refuse("no game");
+	if(s->ws == ws || s->find_seat(ws))
+		return refuse("busy");
+
+	const json ice_servers = msg.contains("iceServers") ? msg["iceServers"] : fetch_turn_ice_servers();
+	const auto seat = std::make_shared<Seat>(Seat{(int)number, ws, nullptr});
+	std::weak_ptr<Seat> weak_seat = seat;
+	std::weak_ptr<Stream> weak_stream = s;
+	std::weak_ptr<Source> weak_source = s->source;
+	// Without the stream, so that nothing in there can reach the console.
+	Transport::Callbacks cbs = make_transport_callbacks(ws, {}, false);
+	cbs.input_json = [weak_source, send = cbs.signal_out, budget = std::make_shared<InputBudget>()](const std::string &in) {
+		if(in.size() > kMaxInputMessageBytes || !budget->take())
+			return;
+		const auto j = nlohmann::ordered_json::parse(in, nullptr, false);
+		const auto t = j.is_object() ? j.find("t") : j.end();
+		if(t == j.end())
+			return;
+		if(*t == "cs")
+			send("{\"type\":\"pad\",\"state\":" + j.dump() + "}");
+		else if(*t == "idr")
+			if(const auto source = weak_source.lock())
+				source->request_idr_for_seats();
+	};
+	// Runs inside send_video, with seats_mutex held.
+	cbs.need_idr = [weak_source]() {
+		if(const auto source = weak_source.lock())
+			source->request_idr_for_seats();
+	};
+	cbs.closed = [weak_stream, weak_seat]() {
+		// this is a libdatachannel callback thread; what it lets go of last is destroyed elsewhere
+		std::thread([weak_stream, weak_seat]() {
+			const auto s = weak_stream.lock();
+			const auto seat = weak_seat.lock();
+			if(s && seat)
+				s->end_seat(seat, "peer connection closed", false);
+		}).detach();
+	};
+	seat->transport = std::make_shared<Relay>(cbs, ice_entries_from_json(ice_servers), msg.value("direct", false));
+	{
+		std::lock_guard<std::mutex> order(buttons_mutex); // a change of the buttons waits until the page knows the old ones
+		if(const char *why = s->add_seat(seat))
+			return refuse(why);
+		CHIAKI_LOGI(bridge_log(), "webbridge: player %d joins", seat->number);
+		if(!ice_servers.empty())
+			ws_send_json(ws, {{"type", "iceServers"}, {"iceServers", ice_servers}});
+		ws_send_json(ws, s->info);
+		uint32_t allowed;
+		{
+			std::lock_guard<std::mutex> lock(stream_mutex);
+			allowed = allowed_buttons(*s) & ~(uint32_t)CHIAKI_CONTROLLER_BUTTON_PS;
+		}
+		ws_send_json(ws, {{"type", "buttons"}, {"allowed", allowed}});
+		ws_send_json(ws, {{"type", "status"}, {"state", "connecting"}});
+	}
+	// Looking up the relay's address can take seconds, and this thread serves every signaling socket.
+	std::thread([s, seat]() {
+		try
+		{
+			seat->transport->setup();
+		}
+		catch(const std::exception &e)
+		{
+			CHIAKI_LOGE(bridge_log(), "webbridge: no connection for player %d: %s", seat->number, e.what());
+			s->end_seat(seat, "peer connection closed", false);
+		}
+	}).detach();
+	if(!ws->isOpen()) // it closed before it had the seat, so nobody else ends it
+		s->end_seat(seat, "disconnected", false);
 }
 
 Transport::Callbacks BridgeServer::make_transport_callbacks(const std::shared_ptr<rtc::WebSocket> &ws,
@@ -1153,7 +1299,7 @@ Transport::Callbacks BridgeServer::make_transport_callbacks(const std::shared_pt
 	cbs.buffered_amount = [weak_ws]() -> size_t {
 		if(auto ws = weak_ws.lock())
 			return ws->bufferedAmount();
-		return SIZE_MAX; // socket gone: behave as saturated
+		return SIZE_MAX;
 	};
 	cbs.input_json = [weak_stream](const std::string &in) {
 		if(auto s = weak_stream.lock())
@@ -1173,10 +1319,6 @@ Transport::Callbacks BridgeServer::make_transport_callbacks(const std::shared_pt
 	if(webrtc)
 	{
 		cbs.closed = [this, weak_ws, weak_stream]() {
-			// The pc failed/closed on its own. Give the browser a grace
-			// window to switch to the ws fallback transport before killing
-			// the (expensive to re-establish) console session. Runs detached:
-			// this is a libdatachannel callback thread.
 			std::thread([this, weak_ws, weak_stream]() {
 				std::this_thread::sleep_for(std::chrono::seconds(8));
 				// The browser closes its pc as it switches, so this can have
@@ -1192,10 +1334,6 @@ Transport::Callbacks BridgeServer::make_transport_callbacks(const std::shared_pt
 	return cbs;
 }
 
-// {"type":"switchTransport","transport":"ws"} — mid-session fallback: the
-// browser gave up on WebRTC (or wants to change transports); swap the media
-// path while the chiaki session keeps running, then request a keyframe so
-// the fresh decoder can sync (the source prepends cached SPS/PPS to it).
 void BridgeServer::switch_transport(std::shared_ptr<rtc::WebSocket> ws, const json &msg)
 {
 	if(msg.value("transport", "") != "ws")
@@ -1235,7 +1373,7 @@ void BridgeServer::switch_transport(std::shared_ptr<rtc::WebSocket> ws, const js
 		std::thread([old]() { old->close(); }).detach();
 	}
 	if(s->source)
-		s->source->request_idr_locked();
+		s->source->request_idr_later();
 }
 
 void BridgeServer::handle_ws_binary(std::shared_ptr<rtc::WebSocket> ws, const uint8_t *data, size_t size)

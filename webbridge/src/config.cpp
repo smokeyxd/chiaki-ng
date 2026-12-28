@@ -5,6 +5,7 @@
 
 #include <chiaki/base64.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -174,7 +175,6 @@ void Config::upsert_console(const ConsoleConfig &nc)
 		bool found = false;
 		for(auto &c : consoles)
 		{
-			// Same console re-registered (match by nickname) or same address
 			if(c.host == nc.host || (!nc.nickname.empty() && c.nickname == nc.nickname))
 			{
 				c = nc;
@@ -192,6 +192,15 @@ nlohmann::json Config::sanitized() const
 {
 	json j;
 	j["psnAccountIdSet"] = psn_account_id_set;
+	if(psn_account_id_set && psn_account_id != decltype(psn_account_id){})
+	{
+		uint32_t tag = 2166136261; // FNV-1a
+		for(const uint8_t byte : psn_account_id)
+			tag = (tag ^ byte) * 16777619;
+		char hex[9];
+		snprintf(hex, sizeof(hex), "%08x", (unsigned)tag);
+		j["psnAccountTag"] = hex;
+	}
 	j["consoles"] = json::array();
 	for(const auto &c : consoles)
 		j["consoles"].push_back({{"host", c.host}, {"nickname", c.nickname}, {"ps5", c.ps5}});

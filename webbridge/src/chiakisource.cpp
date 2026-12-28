@@ -23,11 +23,9 @@ namespace
 
 constexpr uint32_t kTriggers = CHIAKI_CONTROLLER_ANALOG_BUTTON_L2 | CHIAKI_CONTROLLER_ANALOG_BUTTON_R2;
 
-constexpr size_t kMaxInputMessageBytes = 1024;
-constexpr double kInputRatePerSec = 300;
-constexpr double kInputBurst = 60;
 constexpr auto kIdrMinInterval = std::chrono::milliseconds(500);
 constexpr auto kViewerIdrMinInterval = std::chrono::seconds(5);
+constexpr auto kSeatIdrMinInterval = std::chrono::seconds(1);
 constexpr auto kLogInterval = std::chrono::seconds(1);
 constexpr auto kDeadmanLogInterval = std::chrono::seconds(10);
 constexpr auto kDeadmanTick = std::chrono::milliseconds(50);
@@ -94,7 +92,7 @@ const char *intensity_name(ChiakiDualSenseEffectIntensity i)
 	}
 }
 
-} // namespace
+}
 
 ChiakiSource::ChiakiSource(ConsoleConfig console_, StreamProfile profile_, const std::array<uint8_t, 8> &psn_account_id_,
 		uint32_t allowed_buttons_)
@@ -128,18 +126,7 @@ bool ChiakiSource::start(SourceSink sink_, std::string &error)
 	info.video_profile.height = profile.height;
 	info.video_profile.max_fps = profile.fps;
 	info.video_profile.codec = profile.hevc ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
-	// bitrate presets follow the GUI's mapping loosely; console clamps anyway
-	unsigned kbps = profile.bitrate;
-	if(!kbps)
-	{
-		if(profile.height >= 1080)
-			kbps = 15000;
-		else if(profile.height >= 720)
-			kbps = 10000;
-		else
-			kbps = 4000;
-	}
-	info.video_profile.bitrate = kbps;
+	info.video_profile.bitrate = profile.kbps();
 	info.video_profile_auto_downgrade = true;
 	info.enable_keyboard = false;
 	info.enable_dualsense = !report_ds4;
@@ -178,11 +165,8 @@ bool ChiakiSource::start(SourceSink sink_, std::string &error)
 	}
 	{
 		std::lock_guard<std::mutex> lock(state_mutex);
-		const auto now = Clock::now();
-		last_controller_input = now;
+		last_controller_input = Clock::now();
 		neutral = true;
-		bucket_tokens = kInputBurst;
-		bucket_last = now;
 	}
 	started = true;
 	{
@@ -225,16 +209,9 @@ void ChiakiSource::request_idr()
 {
 	if(!started)
 		return;
-	// Explicitly ask the console for an IDR (the desktop client's path). The
-	// console uses long GOPs during gameplay, so it will NOT emit a keyframe
-	// on its own — only this Takion IDRREQUEST reliably produces one. (The
-	// old approach of just returning false from the video callback merely
-	// reports a corrupt frame and does not force a keyframe here.)
 	ChiakiErrorCode err = chiaki_session_request_idr(&session);
 	if(err == CHIAKI_ERR_SUCCESS)
 	{
-		// Discard deltas until the IDR lands so libchiaki stops logging
-		// "missing reference frame" for every frame in the gap.
 		if(session.stream_connection.video_receiver)
 			chiaki_video_receiver_set_waiting_for_idr(session.stream_connection.video_receiver, true);
 	}
@@ -242,25 +219,32 @@ void ChiakiSource::request_idr()
 		CHIAKI_LOGW(bridge_log(), "webbridge: IDR request failed: %s", chiaki_error_string(err));
 }
 
-void ChiakiSource::request_idr_locked()
+// Asked by video_cb with the next frame, as those below. Before the first one,
+// and once the console has hung up, libchiaki's mutexes for sending do not
+// exist, and whoever asks would wait for them for good. The transport need_idr
+// callbacks of player 1 run on that thread already and use request_idr().
+void ChiakiSource::request_idr_later()
 {
-	std::lock_guard<std::mutex> lock(state_mutex);
-	if(started)
-		request_idr();
+	player_wants_idr = true;
+}
+
+void ChiakiSource::request_idr_for_viewers()
+{
+	viewers_want_idr = true;
+}
+
+void ChiakiSource::request_idr_for_seats()
+{
+	seats_want_idr = true;
 }
 
 // Not request_idr(): that one discards the player's frames until the keyframe
 // is there, which is right only for a player who cannot decode them anyway.
-void ChiakiSource::request_idr_for_viewers()
+void ChiakiSource::request_idr_unseen(const char *who)
 {
-	std::lock_guard<std::mutex> lock(state_mutex);
-	const auto now = Clock::now();
-	if(!started || now - last_viewer_idr_request < kViewerIdrMinInterval)
-		return;
-	last_viewer_idr_request = now;
 	const ChiakiErrorCode err = chiaki_session_request_idr(&session);
 	if(err != CHIAKI_ERR_SUCCESS)
-		CHIAKI_LOGW(bridge_log(), "webbridge: IDR request for the viewers failed: %s", chiaki_error_string(err));
+		CHIAKI_LOGW(bridge_log(), "webbridge: IDR request for %s failed: %s", who, chiaki_error_string(err));
 }
 
 bool ChiakiSource::video_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
@@ -268,11 +252,6 @@ bool ChiakiSource::video_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, 
 	auto *self = static_cast<ChiakiSource *>(user);
 	NalScanResult scan = scan_annexb(buf, buf_size, self->profile.hevc);
 
-	// The console sends SPS/PPS(/VPS) only once, in a separate header AU at
-	// stream start. A browser whose DataChannel opens later (or that drops
-	// that one frame) can never configure its decoder. Cache the parameter
-	// sets and prepend them to every keyframe that lacks them, so any
-	// keyframe is a valid decoder entry point.
 	if(scan.parameter_sets)
 		self->param_sets = extract_param_sets(buf, buf_size, self->profile.hevc);
 	if(self->sink.video_frame)
@@ -287,6 +266,21 @@ bool ChiakiSource::video_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, 
 		}
 		else
 			self->sink.video_frame(buf, buf_size, scan.keyframe || scan.parameter_sets);
+	}
+	const auto now = Clock::now();
+	if(self->player_wants_idr.exchange(false))
+		self->request_idr();
+	// Not kept when it is too early: Broadcast asks again with every frame.
+	if(self->viewers_want_idr.exchange(false) && now - self->last_viewer_idr_request >= kViewerIdrMinInterval)
+	{
+		self->last_viewer_idr_request = now;
+		self->request_idr_unseen("the viewers");
+	}
+	if(self->seats_want_idr && now - self->last_seat_idr_request >= kSeatIdrMinInterval)
+	{
+		self->seats_want_idr = false;
+		self->last_seat_idr_request = now;
+		self->request_idr_unseen("players 2 to 4");
 	}
 	(void)frames_lost;
 	(void)frame_recovered;
@@ -456,13 +450,7 @@ void ChiakiSource::handle_input(const std::string &msg)
 	bool within_rate;
 	{
 		std::lock_guard<std::mutex> lock(state_mutex);
-		const auto now = Clock::now();
-		const double elapsed = std::chrono::duration<double>(now - bucket_last).count();
-		bucket_last = now;
-		bucket_tokens = std::min(kInputBurst, bucket_tokens + elapsed * kInputRatePerSec);
-		within_rate = bucket_tokens >= 1.0;
-		if(within_rate)
-			bucket_tokens -= 1.0;
+		within_rate = input_budget.take();
 	}
 	if(!within_rate)
 	{
@@ -486,10 +474,10 @@ void ChiakiSource::handle_input(const std::string &msg)
 	{
 		std::lock_guard<std::mutex> lock(state_mutex);
 		const auto now = Clock::now();
-		if(started && now - last_idr_request >= kIdrMinInterval)
+		if(now - last_idr_request >= kIdrMinInterval)
 		{
 			last_idr_request = now;
-			request_idr();
+			request_idr_later();
 		}
 	}
 	else if(t == "micOn" || t == "micOff")

@@ -36,6 +36,7 @@ function apply(next) {
     if (String(next.session) !== onFor) toast('PS button turned off with the session.');
   }
   $('btn-ps-off').hidden = !next.ps;
+  $('btn-ps-off-play').hidden = !next.ps;
   views = views.filter((v) => v.node.isConnected);
   for (const v of views) v.draw();
   if (focused !== document.body && !focused.getClientRects().length) {
@@ -47,7 +48,8 @@ function apply(next) {
 async function refresh() {
   const asked = version;
   const next = await ask();
-  if (asked === version) apply(next);
+  // No session while the game is on screen: the host is only away for a moment, and PS is as it was.
+  if (asked === version && !(state?.ps && next.session === null && !$('play').hidden)) apply(next);
 }
 
 let queue = Promise.resolve();
@@ -429,7 +431,7 @@ export function startOwner() {
   $('btn-ps-off').addEventListener('click', (e) => whileBusy(e.currentTarget, turnPsOff));
   $('btn-ps-off-play').addEventListener('click', (e) => whileBusy(e.currentTarget, turnPsOff));
   const poll = async () => {
-    const shown = [$('btn-ps-off'), ...views.map((v) => v.node)].some((n) => n.getClientRects().length);
+    const shown = [$('btn-ps-off'), ...document.querySelectorAll('#play.along'), ...views.map((v) => v.node)].some((n) => n.getClientRects().length);
     if (document.visibilityState === 'visible' && shown) {
       await refresh().then(() => (stale.hidden = true), () => (stale.hidden = false));
     }

@@ -1,10 +1,10 @@
 /**
- * site.js — the owner's page: open or closed, who plays, which machine hosts and in what quality, who is let in. The cards for the
- * buttons and PS are the bridge page's own (owner.js).
+ * site.js — the owner's page: open or closed, who plays, how many at once, which machine hosts and in what quality, who is let in. The
+ * cards for the buttons and PS are the bridge page's own (owner.js).
  */
 
 import { api } from './signaling.js';
-import { avatar, clock, secondsSince, waitingText } from './lobby.js';
+import { avatar, clock, fill, person, playerText, secondsSince, waitingText } from './lobby.js';
 import { playCards } from './owner.js';
 import { showPage } from './screens.js';
 import { $, button, choice, h, icon, mmss, openDialog, setOn, statusDot, switchRow, toast, whileBusy } from './ui.js';
@@ -15,17 +15,7 @@ let draws = [];
 
 const change = (body) => api('api/site', body).catch((e) => toast("Couldn't change it. " + e.message, 'error'));
 const running = () => state.playing && state.playing.seconds !== null;
-
-/** Replaces the content only when it says something else, so nothing flickers and the focus stays. @returns {boolean} replaced */
-function fill(node, key, make) {
-  if (node.dataset.key === key) return false;
-  node.dataset.key = key;
-  node.replaceChildren(...make());
-  return true;
-}
-
-const person = (who, text, small) => h('span', { class: 'person' }, avatar(who),
-  h('span', {}, h('span', { class: 'who' }, text), small && h('span', { class: 'help who' }, small)));
+const endsFor = (people) => `This ends the game for ${new Intl.ListFormat('en').format(people.map(({ name }) => name))} now.`;
 
 function sessionCard() {
   const open = switchRow({ text: 'Open for friends', on: state.owner.open, change: (on) => change({ open: on }) });
@@ -55,7 +45,7 @@ function sessionCard() {
     if (watch) {
       const { on, hoursLeft } = owner.watch;
       setOn(watch, on);
-      watchHelp.textContent = !on ? 'Only the person who plays sees the game.'
+      watchHelp.textContent = !on ? `Only ${state.players > 1 ? 'the people who play see' : 'the person who plays sees'} the game.`
         : !hoursLeft ? 'The free hours of this month are used up. Friends can watch again next month.'
           : watchingText(state.watch.viewers) + (hoursLeft < 20 ? ` Hours left this month: ${hoursLeft}.` : '');
     }
@@ -73,6 +63,85 @@ function sessionCard() {
   return h('section', { class: 'card' }, h('h2', {}, 'Session'), open, openHelp, watch, watchHelp, who, waiting, h('div', {}, stop), none);
 }
 
+/** What the PS5 still needs for that many players, from what api/pads said. */
+function padsText({ free, reason }) {
+  const { players, seats, owner } = state;
+  if (owner.watch?.hoursLeft === 0) return 'The free hours of this month are used up. Friends can join again next month.';
+  if (reason === 'no controller') return "PS5 Upload's helper gives no controllers. Make sure that it runs on the PS5, then check again.";
+  if (reason === 'not yet') return "The PS5 isn't ready for more controllers yet. It needs about a minute after it wakes up: check again then.";
+  if (reason === 'no console') return `The ${owner.active} isn't in the PS5's network, so nobody can join. Use a computer that is.`;
+  if (reason) return owner.open ? `The ${owner.active} isn't ready yet, so it can't ask the PS5. Check again in a moment.` : 'Open the site first: then this says if the PS5 is ready.';
+  const ready = 1 + seats.length + free;
+  const more = players - ready;
+  return more <= 0 ? `The PS5 is ready for ${players} players.`
+    : `Sign in ${more} more ${more === 1 ? 'user' : 'users'} on the PS5: it's ready for ${ready} ${ready === 1 ? 'player' : 'players'} so far.`;
+}
+
+function playersCard() {
+  let movedAt = 0;
+  let checks = 0;
+  let checked = '';
+  const pick = choice({
+    label: 'How many can play at once',
+    options: ['1', '2', '3', '4'].map((n) => [n, n]),
+    value: '',
+    pick: async (v) => {
+      const out = state.seats.filter(({ seat }) => seat > v);
+      const body = { players: Number(v) };
+      if (out.length) confirmEnd(`Let only ${v} play at once?`, endsFor(out), 'Change and end their game', body);
+      else await change(body);
+      return false;
+    },
+  });
+  const says = h('p', { role: 'status' });
+  const say = (text) => says.textContent !== text && (says.textContent = text);
+  const check = async () => {
+    const mine = ++checks;
+    const text = await api('api/pads').then(padsText, (e) => "Couldn't check. " + e.message);
+    if (mine === checks) say(text);
+  };
+  const again = button('Check again', '', () => whileBusy(again, check), 'refresh');
+  const help = h('p', { class: 'help' });
+  const rows = h('div', { class: 'guests' });
+  const remove = ({ seat, name }) => {
+    const press = button('Remove', '', () => {
+      if (performance.now() - movedAt < SETTLE_MS) return;
+      whileBusy(press, async () => {
+        try {
+          await api('api/stop', { seat, name });
+          toast(`${name} is out of the game.`, 'success');
+        } catch (e) {
+          toast(`Couldn't remove ${name}. ${e.message}`, 'error');
+        }
+      });
+    });
+    press.setAttribute('aria-label', 'Remove ' + name);
+    return press;
+  };
+  const more = h('div', { class: 'stack' }, h('div', { class: 'line' }, says, again), rows);
+  const card = h('section', { class: 'card', tabindex: '-1' }, h('h2', {}, 'Players'), pick, more, help);
+  draws.push(() => {
+    const { players, seats, owner } = state;
+    pick.set(String(players));
+    more.hidden = players === 1;
+    help.textContent = players === 1 ? 'With more than one, friends can join the running game, and a turn has no time limit.'
+      : 'Extra users have to be signed in on the PS5 before the game starts. Many games want Options to join: turn it on under Buttons friends can use. '
+        + 'A turn has no time limit now, and a lower number ends the game for whoever is above it.'
+        + (owner.watch ? ' Playing along uses up the same free hours as watching.' : '');
+    const now = JSON.stringify([players, owner.active, owner.hosts.find((x) => x.id === owner.active).bridge, owner.watch?.hoursLeft === 0]);
+    if (checked !== now) {
+      checked = now;
+      say('Asking the PS5…');
+      if (players > 1) check();
+    }
+    const focused = rows.contains(document.activeElement) && document.activeElement.getAttribute('aria-label');
+    if (!fill(rows, JSON.stringify(seats), () => seats.map((one) => h('div', { class: 'line' }, person(one, playerText(one)), remove(one))))) return;
+    movedAt = performance.now();
+    if (focused) ([...rows.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === focused) || card).focus({ preventScroll: true });
+  });
+  return card;
+}
+
 function hostCard() {
   const { hosts } = state.owner;
   const pick = hosts.length > 1 && choice({
@@ -80,7 +149,8 @@ function hostCard() {
     options: hosts.map(({ id, label }) => [id, label]),
     value: state.owner.active,
     pick: async (id) => {
-      if (running()) confirmSwitch(id);
+      const { playing, seats } = state;
+      if (running()) confirmEnd(`Switch to the ${id}?`, seats.length ? endsFor([playing, ...seats]) : `This ends ${playing.name}'s session now.`, 'Switch and end session', { host: id });
       else await change({ host: id });
       return false;
     },
@@ -115,8 +185,7 @@ function qualityCard() {
     label: 'Resolution', options: ['360p', '540p', '720p', '1080p'].map((r) => [r, r]), value: '', pick: (v) => set({ resolution: v }),
   });
   const codec = choice({ label: 'Codec', options: Object.entries(CODECS), value: '', pick: (v) => set({ codec: v }) });
-  const codecHelp = h('p', { class: 'help' },
-    "H.265 usually looks better at the same bitrate, but not every browser can show it. Players get H.264 then, people who watch get no picture.");
+  const codecHelp = h('p', { class: 'help' });
   const bitrate = choice({
     label: 'Bitrate (Mbit/s)',
     options: [...BITRATES.map((n) => [n, n]), ['custom', 'Custom']],
@@ -172,6 +241,9 @@ function qualityCard() {
       codec.set(quality.codec);
       bitrate.set(custom ? 'custom' : mbit);
     }
+    codecHelp.textContent = 'H.265 usually looks better at the same bitrate, but not every browser can show it. '
+      + (state.players > 1 ? "If player 1's can't, the game runs in H.264. Anybody else whose browser can't show it can't join or watch."
+        : 'Players get H.264 then, people who watch get no picture.');
     bitrateHelp.textContent = 'If the picture freezes for somebody, take a lower bitrate.'
       + (custom ? ' Above 15 the hours for watching run out faster.' : '');
     const text = !quality ? `Start Host Couch on the ${id} once, then you can change it here.`
@@ -288,18 +360,14 @@ function directCard() {
   return card;
 }
 
-function confirmSwitch(id) {
+function confirmEnd(title, text, press, body) {
   const cancel = button('Cancel', 'ghost', () => dialog.busy || dialog.close());
-  const go = button('Switch and end session', 'danger', () => whileBusy(go, async () => {
+  const go = button(press, 'danger', () => whileBusy(go, async () => {
     dialog.busy = true;
-    await change({ host: id });
+    await change(body);
     dialog.close();
   }));
-  const dialog = openDialog({
-    title: `Switch to the ${id}?`,
-    content: [h('p', {}, `This ends ${state.playing.name}'s session now.`), h('div', { class: 'dialog-actions' }, cancel, go)],
-    first: cancel,
-  });
+  const dialog = openDialog({ title, content: [h('p', {}, text), h('div', { class: 'dialog-actions' }, cancel, go)], first: cancel });
 }
 
 export function drawSite(now, fresh) {
@@ -308,7 +376,8 @@ export function drawSite(now, fresh) {
     draws = [];
     $('owner-content').replaceChildren(h('div', { class: 'columns' },
       h('div', { class: 'column' }, sessionCard(), guestCard(), directCard(), hostCard()),
-      h('div', { class: 'column' }, ...playCards(), qualityCard())));
+      // Players on this side: its rows come and go, and must not move the ones that let a guest in.
+      h('div', { class: 'column' }, ...playCards(), playersCard(), qualityCard())));
   }
   for (const draw of draws) draw();
   if (fresh) showPage('owner', 'Owner');

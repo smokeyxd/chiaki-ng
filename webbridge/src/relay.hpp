@@ -17,10 +17,18 @@
 #include <thread>
 #include <vector>
 
+// A function of the loaded libdatachannel that is not in its headers, because
+// only one built with our patches has it. Null: it has not.
+void *library_function(const char *name);
+
+// From now on every connection may send this much of a game of `kbps` at once,
+// whatever got lost before. Call before the first one of the game is made.
+void relay_set_least_window(unsigned kbps);
+
 // One WebRTC peer: audio as a native RTP Opus track, video as fragmented
 // Annex-B access units on a partially-reliable DataChannel, input as JSON on
-// a reliable DataChannel. Layout and rationale follow moonlight-web (see
-// webbridge/PROTOCOL.md).
+// a reliable DataChannel, controller states on one that waits for nothing.
+// Layout and rationale follow moonlight-web (see webbridge/PROTOCOL.md).
 class Relay : public Transport
 {
 public:
@@ -32,9 +40,8 @@ public:
 	Relay(Callbacks cbs, std::vector<IceServerEntry> ice_servers = {}, bool direct = false);
 	~Relay() override;
 
-	// Creates the PeerConnection; the SDP offer is emitted via signal_out.
 	void setup() override;
-	void handle_signal(const nlohmann::json &msg) override; // answer / candidate
+	void handle_signal(const nlohmann::json &msg) override;
 	void close() override;
 
 	void set_audio_params(unsigned rate, unsigned channels, unsigned samples_per_frame) override;
@@ -73,8 +80,10 @@ private:
 	std::shared_ptr<rtc::DataChannel> video_dc;
 	std::shared_ptr<rtc::DataChannel> input_dc;
 	std::shared_ptr<rtc::DataChannel> mic_dc;
+	std::shared_ptr<rtc::DataChannel> pad_dc;
 
-	std::mutex pc_mutex;
+	std::mutex signal_mutex;
+	std::mutex pc_mutex;     // the media threads take it for every frame
 	bool closed = false;
 
 	std::atomic<bool> stopping{false};
@@ -99,7 +108,6 @@ private:
 
 	unsigned audio_samples_per_frame = 480;
 
-	// pending keyframe if the video DC wasn't open yet
 	std::mutex pending_mutex;
 	std::vector<uint8_t> pending_keyframe;
 

@@ -15,18 +15,13 @@ const CHAN_VIDEO = 0x01;
 const CHAN_AUDIO = 0x02;
 
 export class WsSession {
-  /** @param {import('./signaling.js').Signaling} signaling */
   constructor(signaling) {
     this.signaling = signaling;
     this.isWs = true;
 
-    /** @type {(data: ArrayBuffer) => void} fired per video fragment */
     this.onVideoData = () => {};
-    /** @type {(msg: object) => void} input/event message from the bridge */
     this.onInputMessage = () => {};
-    /** @type {(state: string) => void} */
     this.onConnectionState = () => {};
-    /** @type {() => void} */
     this.onReady = () => {};
 
     this._readyFired = false;
@@ -47,7 +42,6 @@ export class WsSession {
     }
   }
 
-  /** Bridge signaling that concerns the transport. @param {object} msg */
   handleSignal(msg) {
     if (msg.type === 'audioInfo') {
       this._audio.configure(msg.rate || 48000, msg.channels || 2);
@@ -60,11 +54,11 @@ export class WsSession {
     }
   }
 
-  /** @param {object} msg @returns {boolean} */
   sendInput(msg) {
-    if (!this.signaling.ws || this.signaling.ws.readyState !== WebSocket.OPEN) return false;
-    this.signaling.send(msg); // "t"-keyed: the bridge routes it to input
-    return true;
+    if (this.signaling.ws && this.signaling.ws.readyState === WebSocket.OPEN) {
+      this.signaling.send(msg);
+    }
+    return false;
   }
 
   resumeAudio() {
@@ -72,7 +66,7 @@ export class WsSession {
   }
 
   async getNumbers() {
-    return { bytes: this._videoBytes, ping: '' };
+    return { bytes: this._videoBytes, ping: '', direct: false };
   }
 
   close() {
@@ -81,13 +75,7 @@ export class WsSession {
   }
 }
 
-/**
- * Raw-PCM playback via an AudioWorklet with its own jitter buffer (see
- * pcm-player-worklet.js). Tolerates configure()/push() in any order and
- * before the (async) worklet finishes loading.
- */
 class PcmPlayer {
-  /** @param {(msg: string) => void} log */
   constructor(log) {
     this.log = log;
     this.ctx = null;
@@ -95,7 +83,6 @@ class PcmPlayer {
     this.rate = 48000;
     this.channels = 2;
     this._starting = null;
-    /** @type {ArrayBuffer[]} audio received while the worklet loads */
     this._preBuffer = [];
     this.closed = false;
   }
@@ -108,7 +95,6 @@ class PcmPlayer {
     }
   }
 
-  /** @param {ArrayBuffer} buf channel-prefixed audio message */
   push(buf) {
     if (this.closed) return;
     if (!this.node) {
@@ -120,7 +106,6 @@ class PcmPlayer {
   }
 
   _post(buf) {
-    // Odd payload would misalign Int16Array; trim the prefix via slice.
     const pcm = new Int16Array(buf.slice(1));
     this.node.port.postMessage({ pcm }, [pcm.buffer]);
   }
@@ -154,7 +139,6 @@ class PcmPlayer {
     }
   }
 
-  /** Call from a user-gesture handler (iOS autoplay policy). */
   resume() {
     if (this.ctx && this.ctx.state !== 'running') {
       this.ctx.resume().then(() => this.log('[audio] context resumed')).catch(() => {});
@@ -164,7 +148,7 @@ class PcmPlayer {
   close() {
     this.closed = true;
     if (this.node) {
-      try { this.node.disconnect(); } catch { /* gone */ }
+      try { this.node.disconnect(); } catch { }
       this.node = null;
     }
     if (this.ctx) {

@@ -16,7 +16,7 @@ session; the browser is a thin client. Architecture modeled on
 - **Video**: complete Annex-B H.264/HEVC access units from libchiaki's video
   callback, fragmented over a partially-reliable WebRTC DataChannel
   (ordered, 3 retransmits), decoded in the browser with **WebCodecs** in a
-  worker, rendered to an OffscreenCanvas.
+  worker, drawn on the page's own thread as soon as it is there.
 - **Audio**: the Opus frames from libchiaki's audio sink are sent as a native
   **RTP Opus track** on the same PeerConnection — the browser's jitter
   buffer, in-band FEC and packet-loss concealment handle the lossy path.
@@ -121,18 +121,19 @@ wrapper script required:
 LD_LIBRARY_PATH=/path/to/libnice-datachannel/lib ./chiaki-webbridge
 ```
 
-The libnice build needs `libdatachannel-libnice.patch` (made for libdatachannel
-v0.25.0 with libnice 0.1.24):
+The libnice build needs two patches, in this order (made for libdatachannel
+v0.25.0 with its submodules, and libnice 0.1.24):
 
 ```
 git -C libdatachannel apply /path/to/webbridge/libdatachannel-libnice.patch
+git -C libdatachannel apply /path/to/webbridge/libdatachannel-window.patch
 cmake -S libdatachannel -B build -DUSE_NICE=ON
 ```
 
 With MSYS2 also `-DCMAKE_C_FLAGS=-UNOMINMAX -DENABLE_WARNINGS_AS_ERRORS=OFF
 -DNO_EXAMPLES=ON -DNO_TESTS=ON`.
 
-It fixes two things:
+The first fixes two things:
 
 - `CHIAKI_FORCE_RELAY=1` also hides this machine's address from the player.
   Without the patch the library leaves the address out of its messages but still
@@ -140,6 +141,20 @@ It fixes two things:
   start with the switch on and a library without the patch.
 - With libnice 0.1.24, a packet that arrives while a session ends crashes the
   bridge.
+
+The second brings a picture to the browser in one go instead of two or three
+round trips, also when packets get lost (why: PROTOCOL.md, "In one go"). The
+bridge runs without it too, with a warning in its log. It adds:
+
+- A least send window, which the bridge sets with `rtcSetLeastSctpWindow(bytes)`.
+- Send buffers of 1 MB. Windows refuses packets when its 64 KB are full, and a
+  big picture is more than that.
+- The packet repeated after a timeout asks for its answer at once. Chrome
+  otherwise takes 200 ms to answer a single one.
+- No limit of 30 repeats for one message. With a repeat every 400 ms it would end
+  the connection after 12 s, and only the 20 s of a dead line are meant to.
+- On Windows, SCTP's timers keep the real time. They counted a sleep as 10 ms
+  that takes 16, so every wait was half as long again.
 
 ## Status / limitations
 

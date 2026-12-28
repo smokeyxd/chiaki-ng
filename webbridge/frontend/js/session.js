@@ -31,6 +31,7 @@ export class Session {
     this.closed = false;
     this.played = false;
     this.allowed = ~BTN.PS;
+    this.leaving = () => 'Leave? Your turn ends.';
     this.menu = null;
     this.help = null;
     this._attached = false;
@@ -39,23 +40,20 @@ export class Session {
     this._psHinted = false;
     this._listeners = new AbortController();
 
-    // Fresh canvas per session: transferControlToOffscreen is one-shot.
     this.canvas = h('canvas', { width: 1280, height: 720 });
     $('picture').replaceChildren(this.canvas);
-    /** @type {VideoPipeline|null} */
     this.pipeline = null;
     this.codec = 'h264';
+    this.pad = false;
 
     this.signaling = new Signaling(wsPort);
-    /** @type {RtcSession|WsSession|null} — one common surface (see ws-transport.js) */
     this.rtc = null;
     this.useWs = typeof RTCPeerConnection === 'undefined';
-    /** @type {RTCIceServer[]} minted by the bridge (Cloudflare TURN) */
     this.iceServers = [];
     this._rtcDeadline = 0;
 
     this.input = new InputManager({
-      send: (msg) => this.rtc && this.rtc.sendInput(msg),
+      send: (msg) => !!this.rtc && this.rtc.sendInput(msg),
       onGamepadActive: (active) => this._padChanged(active),
       onToggleHelp: () => this.toggleHelp(),
       onMenu: (pad) => this.toggleMenu(pad),
@@ -101,7 +99,6 @@ export class Session {
     this.signaling.onclose = (byUs) => byUs || this.end('Connection to bridge lost');
     this.signaling.onmessage = (msg) => this._onSignal(msg);
 
-    // Remote diagnostics: surface client-side errors in the bridge log.
     this.signaling.log('[client] ' + navigator.userAgent + ' | WebCodecs=' + !!window.VideoDecoder);
     this.vibration.logStart();
     const report = (e) => {
@@ -303,7 +300,8 @@ export class Session {
 
   async _measureRate() {
     if (!this.rtc) return;
-    const { bytes, ping } = await this.rtc.getNumbers();
+    const { bytes, ping, direct } = await this.rtc.getNumbers();
+    if (this.pipeline) this.pipeline.setHoldback(!direct);
     const now = performance.now();
     // The count starts again at 0 when the WebSocket takes over.
     const mbps = (Math.max(0, bytes - this._rate.bytes) * 8) / (now - this._rate.at) / 1000;
@@ -322,6 +320,7 @@ export class Session {
       `ping     ${this._rate.ping || '-'}`,
       `decodeQ  ${s.decodeQueue}  renderQ ${s.renderQueue}`,
       `holdback ${s.holdbackMs} ms`,
+      `decoder  ${s.decodeMs.toFixed(1)} ms, drawn after ${s.drawnMs.toFixed(1)} ms`,
       `frames   ${s.rendered} drawn / ${s.dropped} dropped`,
       this.vibration.statsLine(),
     ].join('\n');
@@ -330,7 +329,7 @@ export class Session {
   _createTransport(kind) {
     const t = kind === 'ws'
       ? new WsSession(this.signaling)
-      : new RtcSession(this.signaling, this.iceServers);
+      : new RtcSession(this.signaling, this.iceServers, this.pad);
     this.rtc = t;
     t.onVideoData = (buf) => {
       this._stepsDone(2);
@@ -343,7 +342,6 @@ export class Session {
     };
     t.onReady = () => clearTimeout(this._rtcDeadline);
     if (kind === 'webrtc') {
-      // Belt for the cases ICE never reaches "failed" (silent UDP blackhole).
       this._rtcDeadline = setTimeout(() => this._webrtcFailed('WebRTC timed out'), WEBRTC_FALLBACK_TIMEOUT_MS);
     }
   }
@@ -356,7 +354,7 @@ export class Session {
     this.signaling.log('[transport] switching to WebSocket: WebRTC failed');
     if (this.rtc) this.rtc.close();
     this._createTransport('ws');
-    if (this.pipeline) this.pipeline.resetStream(); // frameIds restart at 0
+    if (this.pipeline) this.pipeline.resetStream();
     this.signaling.switchTransport('ws');
   }
 
@@ -368,19 +366,19 @@ export class Session {
     switch (msg.type) {
       case 'streamInfo':
         this.codec = msg.codec === 'hevc' ? 'hevc' : 'h264';
+        this.pad = msg.pad === true;
         this._createPipeline();
         break;
       case 'buttons':
         this._allow(msg.allowed);
         break;
       case 'iceServers':
-        // Arrives before the offer; used when the RtcSession is constructed.
         this.iceServers = Array.isArray(msg.iceServers) ? msg.iceServers : [];
         break;
       case 'offer':
         this._createPipeline();
         if (!this.rtc) this._createTransport('webrtc');
-        if (this.rtc.isWs) break; // stale offer after fallback
+        if (this.rtc.isWs) break;
         this.rtc.acceptOffer(msg.sdp).catch((e) => {
           this._webrtcFailed('SDP negotiation failed: ' + e.message);
         });
@@ -399,7 +397,7 @@ export class Session {
         this.end(msg.reason || 'session ended');
         break;
       default:
-        break; // unknown types: tolerate
+        break;
     }
   }
 
@@ -419,7 +417,7 @@ export class Session {
         if (msg.name) $('play-name').textContent = msg.name;
         break;
       default:
-        break; // forward-compatible: ignore unknown types
+        break;
     }
   }
 
@@ -429,7 +427,7 @@ export class Session {
     this.allowed = allowed;
     this.input.allowed = allowed;
     this.vpad.setAllowed(allowed);
-    $('btn-ps-off-play').hidden = !ps || !getToken();
+    if (!this.signaling.join) $('btn-ps-off-play').hidden = !ps || !getToken();
     if (this.menu) this.menu.refresh();
   }
 
