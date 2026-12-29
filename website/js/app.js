@@ -273,9 +273,9 @@ PRIVACY_NOTE.splice(-1, 0, 'That log is deleted after 30 days too, the next time
 loadIcons().catch(() => {});
 for (const node of document.querySelectorAll('.brand-name')) node.textContent = BRAND_NAME;
 $('link-source').href = SOURCE_URL;
-$('privacy-note').append(...PRIVACY_NOTE.map((text) => h('p', {}, text)));
+$('what-we-log').append(...PRIVACY_NOTE.map((text) => h('p', {}, text)));
 $('btn-privacy').addEventListener('click', (e) => {
-  const note = $('privacy-note');
+  const note = $('what-we-log');
   note.hidden = !note.hidden;
   e.currentTarget.setAttribute('aria-expanded', String(!note.hidden));
   e.currentTarget.scrollIntoView({ block: 'nearest' });
