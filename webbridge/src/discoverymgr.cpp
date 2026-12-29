@@ -60,6 +60,7 @@ static void collect_broadcast_addrs(std::vector<struct sockaddr_storage> &out)
 	}
 }
 #else
+// per-interface directed broadcasts (mirrors the Qt GUI)
 static void collect_broadcast_addrs(std::vector<struct sockaddr_storage> &out)
 {
 	struct ifaddrs *ifs = nullptr;

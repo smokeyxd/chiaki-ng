@@ -16,6 +16,8 @@
 #include <mutex>
 #include <thread>
 
+// Runs a real Remote Play session against a registered console and adapts
+// libchiaki's callbacks to the SourceSink interface.
 class ChiakiSource : public Source
 {
 public:
@@ -62,6 +64,8 @@ private:
 	ChiakiAudioSink haptics_sink{};
 	bool session_inited = false;
 	std::atomic<bool> started{false};
+	// cached SPS/PPS(/VPS) with start codes; written and read only on the
+	// video callback thread
 	std::vector<uint8_t> param_sets;
 
 	SourceSink sink;

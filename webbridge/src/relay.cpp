@@ -126,6 +126,8 @@ void Relay::setup_pc()
 	{
 		for(const auto &url : entry.urls)
 		{
+			// libjuice can do STUN and TURN over UDP only; the browser gets
+			// the full list (incl. turns/tcp) via signaling instead.
 			bool stun = url.rfind("stun:", 0) == 0;
 			bool turn_udp = url.rfind("turn:", 0) == 0 && url.find("transport=udp") != std::string::npos;
 			if(!stun && !turn_udp)
@@ -151,8 +153,18 @@ void Relay::setup_pc()
 		cfg.iceServers.emplace_back("stun:stun.l.google.com:19302");
 	if(turn_count)
 		CHIAKI_LOGI(bridge_log(), "webbridge: relay using %zu TURN server(s)", turn_count);
+	// Direct P2P from behind a home router: pin all ICE traffic to one UDP
+	// port (CHIAKI_ICE_PORT) so it can be port-forwarded / firewall-pinholed.
+	// With that single port reachable from the internet, the bridge's srflx
+	// candidate works bidirectionally and no relay is needed.
 	if(const char *ip = std::getenv("CHIAKI_ICE_PORT"); ip && *ip)
 	{
+		// Accept "PORT" or "BEGIN-END". A range (rather than one fixed port)
+		// lets libjuice pick a fresh port per connection, avoiding the ICE
+		// role-conflict / TURN 437 collisions that fixed-port reuse causes on
+		// reconnects. Deliberately NOT enableIceUdpMux: mux demuxes by
+		// connection and drops DTLS it can't map; plain per-connection sockets
+		// handle STUN + DTLS + media cleanly. Forward this whole UDP range.
 		uint16_t begin = 0, end = 0;
 		if(const char *dash = strchr(ip, '-'))
 		{
@@ -168,6 +180,11 @@ void Relay::setup_pc()
 			CHIAKI_LOGI(bridge_log(), "webbridge: pinning ICE to UDP ports %u-%u (forward this range)", begin, end);
 		}
 	}
+	// Cap the MTU so the DTLS handshake (large certificate packets) fragments
+	// into datagrams that survive a low-MTU direct path. STUN checks are tiny
+	// and always cross, so an MTU black hole shows up as "ICE connects, DTLS
+	// stalls" — exactly the direct-path symptom here. The relay path hides it
+	// because Cloudflare re-segments.
 	if(const char *m = std::getenv("CHIAKI_MTU"); m && *m)
 	{
 		int mtu = atoi(m);
@@ -177,6 +194,10 @@ void Relay::setup_pc()
 			CHIAKI_LOGI(bridge_log(), "webbridge: MTU capped at %d", mtu);
 		}
 	}
+	// Bind ICE to one local interface (the forwarded IPv4 LAN address). This
+	// drops the IPv6 srflx candidate, which would otherwise half-open for
+	// remote clients (residential IPv6 inbound is firewalled) and could be
+	// nominated over the working, port-forwarded IPv4 path.
 	if(const char *ba = std::getenv("CHIAKI_BIND_ADDR"); ba && *ba)
 	{
 		cfg.bindAddress = ba;
@@ -202,9 +223,12 @@ void Relay::setup_pc()
 	// the browser gets no channels of its own, and all of ours have a reader.
 	pc->onDataChannel([](std::shared_ptr<rtc::DataChannel> dc) { dc->close(); });
 	pc->onLocalDescription([this](rtc::Description desc) {
+		// Don't emit the offer here — wait for gathering (see send_offer_now).
 		(void)desc;
 	});
 	pc->onLocalCandidate([this, relay_only](rtc::Candidate cand) {
+		// Candidates found after the offer was sent trickle normally; those
+		// before are already embedded in the offer's SDP.
 		if(offer_sent.load())
 		{
 			if(cbs.signal_out)
@@ -251,6 +275,7 @@ void Relay::setup_pc()
 		audio_track->setMediaHandler(packetizer);
 	}
 
+	// --- Video DC: ordered + 3 retransmits (see PROTOCOL.md for rationale).
 	{
 		rtc::DataChannelInit init;
 		init.reliability.unordered = false;
@@ -275,6 +300,7 @@ void Relay::setup_pc()
 		});
 	}
 
+	// --- Input DC: reliable + ordered (defaults).
 	{
 		rtc::DataChannelInit init;
 		init.negotiated = true;
@@ -286,6 +312,9 @@ void Relay::setup_pc()
 		});
 	}
 
+	// --- Mic DC (browser -> bridge): raw 48 kHz mono s16le PCM chunks.
+	// Unordered + lossy: a late voice frame is worthless, and the lib's
+	// encoder tolerates gaps far better than bursts of stale audio.
 	{
 		rtc::DataChannelInit init;
 		init.reliability.unordered = true;
@@ -335,6 +364,9 @@ void Relay::setup()
 {
 	setup_pc();
 
+	// Safety net: if gathering stalls (e.g. a STUN/TURN server is slow or
+	// unreachable), don't hold the offer forever — send whatever we have and
+	// let the rest trickle. TURN allocation is normally done within ~3 s.
 	offer_timer_thread = std::thread([this]() {
 		std::unique_lock<std::mutex> lock(offer_mutex);
 		auto wait = [&] { offer_cv.wait_for(lock, std::chrono::seconds(6), [this] { return offer_timer_stop || relay_silent; }); };
@@ -370,6 +402,8 @@ void Relay::setup()
 
 void Relay::send_offer_now()
 {
+	// Emit the local description (offer) with all candidates gathered so far
+	// embedded in the SDP. Idempotent: only the first call wins.
 	if(offer_sent.exchange(true))
 		return;
 	{
@@ -388,7 +422,7 @@ void Relay::send_offer_now()
 	auto desc = pc_local->localDescription();
 	if(!desc)
 	{
-		offer_sent.store(false);
+		offer_sent.store(false); // allow a later retry
 		return;
 	}
 	if(cbs.signal_out)
@@ -458,6 +492,8 @@ void Relay::close_pc()
 
 void Relay::set_audio_params(unsigned rate, unsigned channels, unsigned samples_per_frame)
 {
+	// RTP timestamps for Opus always tick at 48 kHz regardless of the coded
+	// rate; chiaki streams 48 kHz anyway.
 	(void)rate;
 	(void)channels;
 	audio_samples_per_frame = samples_per_frame ? samples_per_frame : 480;
@@ -495,6 +531,8 @@ void Relay::send_video(const uint8_t *data, size_t size, bool keyframe)
 		idr_pending = !keyframe;
 		if(keyframe)
 		{
+			// Hold the newest keyframe so the stream starts decodable the
+			// moment the channel opens.
 			std::lock_guard<std::mutex> lock(pending_mutex);
 			pending_keyframe.assign(data, data + size);
 		}
@@ -534,6 +572,7 @@ void Relay::send_video(const uint8_t *data, size_t size, bool keyframe)
 		std::lock_guard<std::mutex> lock(queue_mutex);
 		if(queue.size() >= kMaxQueuedFrames)
 		{
+			// Drop oldest delta frames; keyframes stay.
 			for(auto it = queue.begin(); it != queue.end();)
 			{
 				if(!it->keyframe)

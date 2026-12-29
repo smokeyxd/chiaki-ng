@@ -50,6 +50,8 @@ static void set_env_if_unset(const char *name, const char *value)
 #endif
 }
 
+// Minimal dotenv: KEY=VALUE lines, '#' comments; does not override existing
+// environment variables.
 static void load_dotenv(const std::string &path)
 {
 	FILE *f = fopen(path.c_str(), "r");
@@ -73,6 +75,7 @@ static void load_dotenv(const std::string &path)
 		char *v = eq + 1;
 		if(char *nl = strchr(v, '\n'))
 			*nl = '\0';
+		// strip optional quotes
 		size_t vl = strlen(v);
 		if(vl >= 2 && ((v[0] == '"' && v[vl - 1] == '"') || (v[0] == '\'' && v[vl - 1] == '\'')))
 		{
@@ -185,6 +188,7 @@ int main(int argc, char **argv)
 	timeBeginPeriod(1);
 #endif
 
+	// directory containing the binary (for default frontend dir and .env)
 	std::string bin_dir;
 	{
 #ifdef _WIN32

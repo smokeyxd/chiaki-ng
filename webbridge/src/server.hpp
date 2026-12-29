@@ -54,6 +54,9 @@ private:
 		std::shared_ptr<Transport> transport;
 	};
 
+	// One active streaming client and its session. The transport can be
+	// swapped mid-session (WebRTC -> WebSocket fallback) without touching
+	// the source; senders go through get_transport().
 	struct Stream
 	{
 		std::shared_ptr<rtc::WebSocket> ws;
@@ -67,6 +70,7 @@ private:
 		std::mutex transport_mutex;
 		std::shared_ptr<Transport> transport;
 
+		// audio params cached so a swapped-in transport can be primed
 		std::mutex audio_mutex;
 		unsigned audio_rate = 0, audio_channels = 0, audio_spf = 0;
 
@@ -150,11 +154,13 @@ private:
 
 	std::mutex buttons_mutex; // orders the "buttons" messages; taken before stream_mutex and seats_mutex
 	std::mutex stream_mutex;
-	std::shared_ptr<Stream> stream;
+	std::shared_ptr<Stream> stream; // null when idle
 	uint32_t blocked_buttons = kBlockedByDefault;
 	// Starts anywhere, so an id from before a restart does not match again.
 	uint64_t last_stream_id = (uint64_t)std::random_device{}() << 16;
 
+	// keep connected signaling clients alive (rtc::WebSocketServer hands out
+	// shared_ptrs but does not retain them)
 	std::mutex clients_mutex;
 	std::vector<std::shared_ptr<rtc::WebSocket>> clients;
 	size_t allowed_clients = 0;

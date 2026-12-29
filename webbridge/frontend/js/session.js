@@ -42,13 +42,16 @@ export class Session {
 
     this.canvas = h('canvas', { width: 1280, height: 720 });
     $('picture').replaceChildren(this.canvas);
+    /** @type {VideoPipeline|null} */
     this.pipeline = null;
     this.codec = 'h264';
     this.pad = false;
 
     this.signaling = new Signaling(wsPort);
+    /** @type {RtcSession|WsSession|null} — one common surface (see ws-transport.js) */
     this.rtc = null;
     this.useWs = typeof RTCPeerConnection === 'undefined';
+    /** @type {RTCIceServer[]} minted by the bridge (Cloudflare TURN) */
     this.iceServers = [];
     this._rtcDeadline = 0;
 
@@ -99,6 +102,7 @@ export class Session {
     this.signaling.onclose = (byUs) => byUs || this.end('Connection to bridge lost');
     this.signaling.onmessage = (msg) => this._onSignal(msg);
 
+    // Remote diagnostics: surface client-side errors in the bridge log.
     this.signaling.log('[client] ' + navigator.userAgent + ' | WebCodecs=' + !!window.VideoDecoder);
     this.vibration.logStart();
     const report = (e) => {
@@ -342,6 +346,7 @@ export class Session {
     };
     t.onReady = () => clearTimeout(this._rtcDeadline);
     if (kind === 'webrtc') {
+      // Belt for the cases ICE never reaches "failed" (silent UDP blackhole).
       this._rtcDeadline = setTimeout(() => this._webrtcFailed('WebRTC timed out'), WEBRTC_FALLBACK_TIMEOUT_MS);
     }
   }
@@ -354,7 +359,7 @@ export class Session {
     this.signaling.log('[transport] switching to WebSocket: WebRTC failed');
     if (this.rtc) this.rtc.close();
     this._createTransport('ws');
-    if (this.pipeline) this.pipeline.resetStream();
+    if (this.pipeline) this.pipeline.resetStream(); // frameIds restart at 0
     this.signaling.switchTransport('ws');
   }
 
@@ -373,12 +378,13 @@ export class Session {
         this._allow(msg.allowed);
         break;
       case 'iceServers':
+        // Arrives before the offer; used when the RtcSession is constructed.
         this.iceServers = Array.isArray(msg.iceServers) ? msg.iceServers : [];
         break;
       case 'offer':
         this._createPipeline();
         if (!this.rtc) this._createTransport('webrtc');
-        if (this.rtc.isWs) break;
+        if (this.rtc.isWs) break; // stale offer after fallback
         this.rtc.acceptOffer(msg.sdp).catch((e) => {
           this._webrtcFailed('SDP negotiation failed: ' + e.message);
         });
@@ -397,7 +403,7 @@ export class Session {
         this.end(msg.reason || 'session ended');
         break;
       default:
-        break;
+        break; // unknown types: tolerate
     }
   }
 
@@ -417,7 +423,7 @@ export class Session {
         if (msg.name) $('play-name').textContent = msg.name;
         break;
       default:
-        break;
+        break; // forward-compatible: ignore unknown types
     }
   }
 

@@ -40,8 +40,9 @@ public:
 	Relay(Callbacks cbs, std::vector<IceServerEntry> ice_servers = {}, bool direct = false);
 	~Relay() override;
 
+	// Creates the PeerConnection; the SDP offer is emitted via signal_out.
 	void setup() override;
-	void handle_signal(const nlohmann::json &msg) override;
+	void handle_signal(const nlohmann::json &msg) override; // answer / candidate
 	void close() override;
 
 	void set_audio_params(unsigned rate, unsigned channels, unsigned samples_per_frame) override;
@@ -108,6 +109,7 @@ private:
 
 	unsigned audio_samples_per_frame = 480;
 
+	// pending keyframe if the video DC wasn't open yet
 	std::mutex pending_mutex;
 	std::vector<uint8_t> pending_keyframe;
 

@@ -174,6 +174,7 @@ void Config::upsert_console(const ConsoleConfig &nc)
 {
 	{
 		std::lock_guard<std::mutex> lock(mutex);
+		// Same console re-registered (match by nickname) or same address
 		consoles.erase(std::remove_if(consoles.begin(), consoles.end(), [&nc](const ConsoleConfig &c) {
 			return c.host == nc.host || (!nc.nickname.empty() && c.nickname == nc.nickname);
 		}), consoles.end());

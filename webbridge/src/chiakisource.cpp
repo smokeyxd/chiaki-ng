@@ -92,7 +92,7 @@ const char *intensity_name(ChiakiDualSenseEffectIntensity i)
 	}
 }
 
-}
+} // namespace
 
 ChiakiSource::ChiakiSource(ConsoleConfig console_, StreamProfile profile_, const std::array<uint8_t, 8> &psn_account_id_,
 		uint32_t allowed_buttons_)
@@ -209,9 +209,16 @@ void ChiakiSource::request_idr()
 {
 	if(!started)
 		return;
+	// Explicitly ask the console for an IDR (the desktop client's path). The
+	// console uses long GOPs during gameplay, so it will NOT emit a keyframe
+	// on its own — only this Takion IDRREQUEST reliably produces one. (The
+	// old approach of just returning false from the video callback merely
+	// reports a corrupt frame and does not force a keyframe here.)
 	ChiakiErrorCode err = chiaki_session_request_idr(&session);
 	if(err == CHIAKI_ERR_SUCCESS)
 	{
+		// Discard deltas until the IDR lands so libchiaki stops logging
+		// "missing reference frame" for every frame in the gap.
 		if(session.stream_connection.video_receiver)
 			chiaki_video_receiver_set_waiting_for_idr(session.stream_connection.video_receiver, true);
 	}
@@ -252,6 +259,11 @@ bool ChiakiSource::video_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, 
 	auto *self = static_cast<ChiakiSource *>(user);
 	NalScanResult scan = scan_annexb(buf, buf_size, self->profile.hevc);
 
+	// The console sends SPS/PPS(/VPS) only once, in a separate header AU at
+	// stream start. A browser whose DataChannel opens later (or that drops
+	// that one frame) can never configure its decoder. Cache the parameter
+	// sets and prepend them to every keyframe that lacks them, so any
+	// keyframe is a valid decoder entry point.
 	if(scan.parameter_sets)
 		self->param_sets = extract_param_sets(buf, buf_size, self->profile.hevc);
 	if(self->sink.video_frame)

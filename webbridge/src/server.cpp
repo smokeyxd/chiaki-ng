@@ -141,6 +141,11 @@ static bool reject_unauthorized(const httplib::Request &req, httplib::Response &
 	return true;
 }
 
+// Mint short-lived STUN/TURN credentials from Cloudflare's TURN service
+// (CHIAKI_TURN_KEY_ID / CHIAKI_TURN_API_TOKEN in the environment / .env).
+// Returns the ready-to-use RTCPeerConnection iceServers array — cached until
+// shortly before the credentials expire. Empty array when unconfigured or the
+// API is unreachable (WebRTC then runs STUN-only, as before).
 static json fetch_turn_ice_servers()
 {
 	const char *key_id = std::getenv("CHIAKI_TURN_KEY_ID");
@@ -167,7 +172,7 @@ static json fetch_turn_ice_servers()
 	{
 		CHIAKI_LOGW(bridge_log(), "webbridge: TURN credential fetch failed (%s)",
 				res ? std::to_string(res->status).c_str() : "unreachable");
-		return cached;
+		return cached; // possibly stale-but-valid, else empty
 	}
 	json j = json::parse(res->body, nullptr, false);
 	if(!j.is_object() || !j.contains("iceServers"))
@@ -176,10 +181,10 @@ static json fetch_turn_ice_servers()
 		return cached;
 	}
 	json servers = j["iceServers"];
-	if(servers.is_object())
+	if(servers.is_object()) // older API shape: single object
 		servers = json::array({servers});
 	cached = servers;
-	cached_until = now + ttl - 300;
+	cached_until = now + ttl - 300; // refresh well before expiry
 	CHIAKI_LOGI(bridge_log(), "webbridge: minted TURN credentials (ttl %d s)", ttl);
 	return cached;
 }
@@ -362,6 +367,8 @@ bool BridgeServer::start()
 		for(const auto &origin : split_list(extra))
 			allowed_origins.push_back(origin);
 
+	// best-effort; REST still works without it. Registered consoles get
+	// direct unicast pings in case broadcast doesn't reach them.
 	{
 		std::vector<std::string> unicast;
 		std::lock_guard<std::mutex> lock(config.mutex);
@@ -370,6 +377,7 @@ bool BridgeServer::start()
 		discovery.start(unicast);
 	}
 
+	// --- signaling WebSocket
 	try
 	{
 		rtc::WebSocketServerConfiguration wscfg;
@@ -385,6 +393,7 @@ bool BridgeServer::start()
 		return false;
 	}
 
+	// --- HTTP: static frontend + REST
 	http = std::make_unique<httplib::Server>();
 	http->set_payload_max_length(32 * 1024);
 	http->set_keep_alive_max_count(1);
@@ -941,6 +950,7 @@ void BridgeServer::on_ws_client(std::shared_ptr<rtc::WebSocket> ws)
 		if(s)
 		{
 			CHIAKI_LOGI(bridge_log(), "webbridge: streaming client disconnected, stopping session");
+			// this is a libdatachannel callback thread; teardown elsewhere
 			std::thread([s]() { s->end(); }).detach();
 		}
 	});
@@ -953,6 +963,8 @@ void BridgeServer::handle_ws_message(std::shared_ptr<rtc::WebSocket> ws, const s
 		return;
 	const std::string type = j.value("type", "");
 
+	// "t"-keyed messages are browser input riding the signaling socket
+	// (ws transport mode) — distinct namespace from "type"-keyed signaling.
 	if(type.empty() && j.contains("t"))
 	{
 		std::shared_ptr<Stream> s;
@@ -1059,7 +1071,7 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 	if(demo)
 	{
 #ifdef CHIAKI_WEBBRIDGE_DEMO
-		profile.hevc = false;
+		profile.hevc = false; // demo encodes H.264
 		s->source = std::make_shared<DemoSource>(profile);
 #else
 		ws_send_json(ws, {{"type", "quit"}, {"reason", "demo mode is not built in"}, {"error", true}});
@@ -1098,6 +1110,8 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 	relay_set_least_window(profile.kbps());
 	if(use_webrtc)
 	{
+		// TURN relay (if configured) as the middle fallback tier: browsers
+		// get the full server list; the Relay filters what libjuice can use.
 		json ice_servers = msg.contains("iceServers") ? msg["iceServers"] : fetch_turn_ice_servers();
 		if(!ice_servers.empty())
 			ws_send_json(ws, {{"type", "iceServers"}, {"iceServers", ice_servers}});
@@ -1154,6 +1168,8 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 				t->send_input_json(json_msg);
 	};
 	sink.quit = [this, weak_ws](const std::string &reason, bool error) {
+		// runs on the chiaki session thread; stop_stream joins that thread,
+		// so it must run elsewhere
 		std::thread([this, weak_ws, reason, error]() {
 			if(auto ws = weak_ws.lock())
 				stop_stream(ws, reason, error, true);
@@ -1178,7 +1194,7 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 		return;
 	}
 	ws_send_json(ws, {{"type", "status"}, {"state", "connecting"}});
-	s->transport->setup();
+	s->transport->setup(); // webrtc: emits the offer; ws: announces connected
 	stream = s;
 }
 
@@ -1304,7 +1320,7 @@ Transport::Callbacks BridgeServer::make_transport_callbacks(const std::shared_pt
 	cbs.buffered_amount = [weak_ws]() -> size_t {
 		if(auto ws = weak_ws.lock())
 			return ws->bufferedAmount();
-		return SIZE_MAX;
+		return SIZE_MAX; // socket gone: behave as saturated
 	};
 	cbs.input_json = [weak_stream](const std::string &in) {
 		if(auto s = weak_stream.lock())
@@ -1324,6 +1340,10 @@ Transport::Callbacks BridgeServer::make_transport_callbacks(const std::shared_pt
 	if(webrtc)
 	{
 		cbs.closed = [this, weak_ws, weak_stream]() {
+			// The pc failed/closed on its own. Give the browser a grace
+			// window to switch to the ws fallback transport before killing
+			// the (expensive to re-establish) console session. Runs detached:
+			// this is a libdatachannel callback thread.
 			std::thread([this, weak_ws, weak_stream]() {
 				std::this_thread::sleep_for(std::chrono::seconds(8));
 				// The browser closes its pc as it switches, so this can have
@@ -1339,6 +1359,10 @@ Transport::Callbacks BridgeServer::make_transport_callbacks(const std::shared_pt
 	return cbs;
 }
 
+// {"type":"switchTransport","transport":"ws"} — mid-session fallback: the
+// browser gave up on WebRTC (or wants to change transports); swap the media
+// path while the chiaki session keeps running, then request a keyframe so
+// the fresh decoder can sync (the source prepends cached SPS/PPS to it).
 void BridgeServer::switch_transport(std::shared_ptr<rtc::WebSocket> ws, const json &msg)
 {
 	if(msg.value("transport", "") != "ws")
