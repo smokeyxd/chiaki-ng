@@ -132,6 +132,8 @@ static void usage(const char *argv0)
 
 int main(int argc, char **argv)
 {
+	// Into a pipe the log would go in blocks of 4 KB, and the last one is lost when the bridge is stopped from outside.
+	setvbuf(stdout, nullptr, _IONBF, 0);
 	ServerOptions options;
 	std::string config_path;
 	std::string env_path;
