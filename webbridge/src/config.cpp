@@ -5,6 +5,7 @@
 
 #include <chiaki/base64.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -160,30 +161,23 @@ void Config::save()
 		CHIAKI_LOGI(bridge_log(), "webbridge: saved config %s", path.c_str());
 }
 
+// An address says where a console is now, not which one it is: for one that is not stored, the last pairing counts.
 const ConsoleConfig *Config::find_console(const std::string &host) const
 {
 	for(const auto &c : consoles)
 		if(c.host == host)
 			return &c;
-	return nullptr;
+	return consoles.empty() ? nullptr : &consoles.back();
 }
 
 void Config::upsert_console(const ConsoleConfig &nc)
 {
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		bool found = false;
-		for(auto &c : consoles)
-		{
-			if(c.host == nc.host || (!nc.nickname.empty() && c.nickname == nc.nickname))
-			{
-				c = nc;
-				found = true;
-				break;
-			}
-		}
-		if(!found)
-			consoles.push_back(nc);
+		consoles.erase(std::remove_if(consoles.begin(), consoles.end(), [&nc](const ConsoleConfig &c) {
+			return c.host == nc.host || (!nc.nickname.empty() && c.nickname == nc.nickname);
+		}), consoles.end());
+		consoles.push_back(nc);
 	}
 	save();
 }

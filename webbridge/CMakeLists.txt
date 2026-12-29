@@ -66,7 +66,7 @@ endif()
 
 if(WIN32)
 	target_compile_definitions(chiaki-webbridge PRIVATE _WIN32_WINNT=0x0A00)
-	target_link_libraries(chiaki-webbridge iphlpapi ws2_32)
+	target_link_libraries(chiaki-webbridge iphlpapi winmm ws2_32)
 endif()
 
 set_target_properties(chiaki-webbridge PROPERTIES

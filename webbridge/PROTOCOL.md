@@ -26,7 +26,9 @@ must build the WS URL by substituting the port segment in its own URL
 - `POST /api/wakeup` `{ "host" }` → `204` (console must be registered)
 - `POST /api/register` `{ "host", "ps5": bool, "pin": number,
   "psnAccountId": base64 string }` → `200 { "nickname" }` on success,
-  `4xx/5xx { "error" }` on failure. Blocking (runs chiaki_regist).
+  `4xx/5xx { "error" }` on failure. Blocking (runs chiaki_regist). A new
+  pairing replaces the one with the same address or name; one that fails
+  changes nothing, the account ID neither.
 - `GET /api/config` → sanitized config (no keys), includes
   `{ "psnAccountIdSet": bool, "consoles": [...] }`, and with an account ID
   `"psnAccountTag"` (FNV-1a, 32 bit, of its 8 bytes, 8 hex digits): it tells
@@ -37,7 +39,9 @@ must build the WS URL by substituting the port segment in its own URL
 Client connects, then:
 
 1. client → `{ "type": "start", "host": "<ip>" }` or
-   `{ "type": "start", "demo": true }`, optional fields:
+   `{ "type": "start", "demo": true }`. `host` says where the console is now:
+   the pairing is the one stored for that address, else the last one made.
+   Without a `host` it goes where that pairing was made. Optional fields:
    `"resolution": "360p"|"540p"|"720p"|"1080p"`, `"fps": 30|60`,
    `"codec": "h264"|"hevc"`, `"bitrate": number (kbps, 0 = preset)`,
    `"transport": "webrtc"|"ws"` (default webrtc),

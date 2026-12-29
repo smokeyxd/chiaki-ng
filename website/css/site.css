@@ -78,6 +78,8 @@
   main:has(.joining:not([hidden])) { padding-block: var(--sp-2); }
 }
 .hosts, .direct { display: grid; gap: var(--sp-1); }
+.address { display: flex; align-items: end; gap: var(--sp-3); max-width: 400px; }
+.address > .field { flex: 1; min-width: 0; }
 .pairs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: var(--sp-4); }
 .pairs > div { display: grid; gap: var(--sp-2); align-content: start; min-width: 0; }
 .person { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }

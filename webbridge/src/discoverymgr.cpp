@@ -5,6 +5,7 @@
 
 #ifdef _WIN32
 #include <iphlpapi.h>
+#include <mswsock.h>
 #else
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -59,7 +60,6 @@ static void collect_broadcast_addrs(std::vector<struct sockaddr_storage> &out)
 	}
 }
 #else
-// per-interface directed broadcasts (mirrors the Qt GUI)
 static void collect_broadcast_addrs(std::vector<struct sockaddr_storage> &out)
 {
 	struct ifaddrs *ifs = nullptr;
@@ -157,6 +157,13 @@ bool DiscoveryManager::start(const std::vector<std::string> &extra_unicast)
 		CHIAKI_LOGE(bridge_log(), "webbridge: discovery service init failed: %s", chiaki_error_string(err));
 		return false;
 	}
+#ifdef _WIN32
+	// A device at a console's old address answers "port closed". Windows makes that an error of the next read, and at an error the search ends for good.
+	BOOL report = FALSE;
+	DWORD returned = 0;
+	if(WSAIoctl(service.discovery.socket, SIO_UDP_CONNRESET, &report, sizeof(report), nullptr, 0, &returned, nullptr, nullptr) != 0)
+		CHIAKI_LOGW(bridge_log(), "webbridge: SIO_UDP_CONNRESET failed (%d)", WSAGetLastError());
+#endif
 	active = true;
 	CHIAKI_LOGI(bridge_log(), "webbridge: discovery service running (%zu broadcast addrs)", broadcast_addrs.size());
 	return true;

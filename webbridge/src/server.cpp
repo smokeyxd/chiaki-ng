@@ -540,9 +540,6 @@ void BridgeServer::setup_rest()
 				res.set_content(json{{"error", "invalid psnAccountId (expect base64 of 8 bytes)"}}.dump(), "application/json");
 				return;
 			}
-			std::lock_guard<std::mutex> lock(config.mutex);
-			config.psn_account_id = account_id;
-			config.psn_account_id_set = true;
 		}
 		else if(!config.psn_account_id_set)
 		{
@@ -559,6 +556,12 @@ void BridgeServer::setup_rest()
 			res.status = 500;
 			res.set_content(json{{"error", error}}.dump(), "application/json");
 			return;
+		}
+		{
+			// Not before: until then the old pairing stays, and with it whose it is.
+			std::lock_guard<std::mutex> lock(config.mutex);
+			config.psn_account_id = account_id;
+			config.psn_account_id_set = true;
 		}
 		config.upsert_console(console);
 		res.set_content(json{{"nickname", console.nickname}}.dump(), "application/json");
@@ -1077,6 +1080,8 @@ void BridgeServer::start_stream(std::shared_ptr<rtc::WebSocket> ws, const json &
 			}
 			console = *c;
 		}
+		if(!host.empty())
+			console.host = host;
 		s->source = std::make_shared<ChiakiSource>(console, profile, config.psn_account_id, allowed_buttons(*s));
 		CHIAKI_LOGI(bridge_log(), "webbridge: buttons blocked: %s; PS blocked", button_list(blocked_buttons).c_str());
 	}

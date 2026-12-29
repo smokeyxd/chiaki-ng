@@ -1,6 +1,6 @@
 /**
- * site.js — the owner's page: open or closed, who plays, how many at once, which machine hosts and in what quality, who is let in. The
- * cards for the buttons and PS are the bridge page's own (owner.js).
+ * site.js — the owner's page: open or closed, who plays, how many at once, which machine hosts, where the PS5 is and as whom, in what
+ * quality, who is let in. The cards for the buttons and PS are the bridge page's own (owner.js).
  */
 
 import { api } from './signaling.js';
@@ -63,6 +63,53 @@ function sessionCard() {
   return h('section', { class: 'card' }, h('h2', {}, 'Session'), open, openHelp, watch, watchHelp, who, waiting, h('div', {}, stop), none);
 }
 
+function asked(path, press, textOf) {
+  let checks = 0;
+  let last = '';
+  const says = h('p', { role: 'status' });
+  const say = (text) => says.textContent !== text && (says.textContent = text);
+  const check = async () => {
+    const mine = ++checks;
+    const answer = await api(path).catch((e) => e);
+    if (mine === checks) say(answer instanceof Error ? "Couldn't check. " + answer.message : textOf(answer));
+  };
+  const again = button(press, '', () => whileBusy(again, check), 'refresh');
+  const tell = (text) => {
+    checks++; // an answer that is still on its way is about what was before
+    say(text);
+  };
+  return {
+    line: h('div', { class: 'line' }, says, again),
+    check,
+    tell,
+    follow: (about, wanted) => {
+      if (about === last) return;
+      last = about;
+      tell('Asking the PS5…');
+      if (wanted) check();
+    },
+  };
+}
+
+function errorLine(id) {
+  const error = h('p', { class: 'error', role: 'alert', id, hidden: true });
+  const refuse = (text) => {
+    error.hidden = !text;
+    error.replaceChildren(...(text ? [icon('warning', 16), text] : []));
+  };
+  return { error, refuse };
+}
+
+function textField(id, label, attrs) {
+  const line = errorLine(id);
+  const input = h('input', { type: 'text', autocomplete: 'off', class: 'mono', 'aria-describedby': id, ...attrs });
+  const refuse = (text) => {
+    input.setAttribute('aria-invalid', String(!!text));
+    line.refuse(text);
+  };
+  return { input, error: line.error, refuse, field: h('label', { class: 'field' }, h('span', { class: 'label' }, label), input) };
+}
+
 /** What the PS5 still needs for that many players, from what api/pads said. */
 function padsText({ free, reason }) {
   const { players, seats, owner } = state;
@@ -79,8 +126,6 @@ function padsText({ free, reason }) {
 
 function playersCard() {
   let movedAt = 0;
-  let checks = 0;
-  let checked = '';
   const pick = choice({
     label: 'How many can play at once',
     options: ['1', '2', '3', '4'].map((n) => [n, n]),
@@ -93,14 +138,7 @@ function playersCard() {
       return false;
     },
   });
-  const says = h('p', { role: 'status' });
-  const say = (text) => says.textContent !== text && (says.textContent = text);
-  const check = async () => {
-    const mine = ++checks;
-    const text = await api('api/pads').then(padsText, (e) => "Couldn't check. " + e.message);
-    if (mine === checks) say(text);
-  };
-  const again = button('Check again', '', () => whileBusy(again, check), 'refresh');
+  const ready = asked('api/pads', 'Check again', padsText);
   const help = h('p', { class: 'help' });
   const rows = h('div', { class: 'guests' });
   const remove = ({ seat, name }) => {
@@ -118,7 +156,7 @@ function playersCard() {
     press.setAttribute('aria-label', 'Remove ' + name);
     return press;
   };
-  const more = h('div', { class: 'stack' }, h('div', { class: 'line' }, says, again), rows);
+  const more = h('div', { class: 'stack' }, ready.line, rows);
   const card = h('section', { class: 'card', tabindex: '-1' }, h('h2', {}, 'Players'), pick, more, help);
   draws.push(() => {
     const { players, seats, owner } = state;
@@ -128,12 +166,7 @@ function playersCard() {
       : 'Extra users have to be signed in on the PS5 before the game starts. Many games want Options to join: turn it on under Buttons friends can use. '
         + 'A turn has no time limit now, and a lower number ends the game for whoever is above it.'
         + (owner.watch ? ' Playing along uses up the same free hours as watching.' : '');
-    const now = JSON.stringify([players, owner.active, owner.hosts.find((x) => x.id === owner.active).bridge, owner.watch?.hoursLeft === 0]);
-    if (checked !== now) {
-      checked = now;
-      say('Asking the PS5…');
-      if (players > 1) check();
-    }
+    ready.follow(JSON.stringify([players, owner.active, owner.hosts.find((x) => x.id === owner.active).bridge, owner.watch?.hoursLeft === 0, owner.paired]), players > 1);
     const focused = rows.contains(document.activeElement) && document.activeElement.getAttribute('aria-label');
     if (!fill(rows, JSON.stringify(seats), () => seats.map((one) => h('div', { class: 'line' }, person(one, playerText(one)), remove(one))))) return;
     movedAt = performance.now();
@@ -164,6 +197,97 @@ function hostCard() {
   });
   return h('section', { class: 'card' }, h('h2', {}, 'Stream host'), pick, lines,
     pick && h('p', { class: 'help' }, 'Switching ends a running session.'));
+}
+
+const PS5_NEEDS = {
+  playing: () => 'Somebody is playing. Stop the session first.',
+  busy: () => 'The PS5 is still busy with the last game. Wait half a minute, then try again.',
+  refused: () => 'The PS5 said no. Wait a minute, then try again.',
+  changed: () => 'Somebody else is in front on the PS5 now. Look at the name on the button, then press it again.',
+  asleep: () => 'It is in rest mode. Turn it on, then look again.',
+  off: () => 'Remote Play is off on the PS5: turn it on under Settings, System, Remote Play.',
+  'not allowed': (next) => `The PS5 doesn't let ${next || 'its user'} use Remote Play yet: turn it on for them under Settings, System, Remote Play.`,
+  'no account': () => 'Nobody who is signed in on the PS5 has a PSN account, and Remote Play needs one.',
+  'no controller': () => "PS5 Upload's helper doesn't answer. Send it to the PS5 again (in PS5 Upload under Connection), then look again.",
+};
+const ADDRESS = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/i;
+
+function ps5Card() {
+  const chosen = () => state.owner.hosts.find((x) => x.id === state.owner.active);
+  let shown = '';
+  let next = '';
+  const show = (node, on) => {
+    if (!on && node.contains(document.activeElement)) card.focus({ preventScroll: true });
+    node.hidden = !on;
+  };
+  const failed = errorLine('pair-error');
+  // No toasts here: they come up where this card is. It says its news itself.
+  const pair = button('', '', () => whileBusy(pair, async () => {
+    const { id } = chosen();
+    failed.refuse('');
+    now.tell('Pairing. This can take a minute.');
+    try {
+      await api('api/pair', { as: next }); // the site counts it, and the card asks again
+    } catch (e) {
+      failed.refuse(`Couldn't pair the ${id}. ` + (PS5_NEEDS[e.code]?.() || e.message));
+      await now.check();
+    }
+  }), 'gamepad');
+  const pairHelp = h('p', { class: 'help' }, 'To play as somebody else, switch to them on the PS5, then look again. The TV shows a code for a moment: you can ignore it.');
+  const who = h('div', { class: 'stack', hidden: true }, h('div', {}, pair), failed.error, pairHelp);
+  const now = asked('api/ps5', 'Look again', ({ finds, found, ours, now: runsAs, next: inFront = '', same, reason }) => {
+    const { id, address } = chosen();
+    next = inFront;
+    pair.lastChild.data = same ? 'Pair again' : `Play as ${next || 'the user in front'}`;
+    show(who, found && !reason);
+    if (reason) failed.refuse(''); // or it would be back, and old, once that is solved
+    if (reason === 'offline') return `The ${id} doesn't answer.`;
+    if (!finds) return `The ${id} goes to the address ${address ? 'you typed' : 'from its settings'}.`;
+    if (reason === 'closed') {
+      return state.owner.open ? `The ${id} is getting ready. This updates by itself.`
+        : `Open the site first: then this says if the ${id} finds the PS5, and whom games run as.`;
+    }
+    if (!found) {
+      return address ? `The ${id} doesn't see the PS5: it's off, or behind another router. Games go to the address you typed.`
+        : `The ${id} doesn't find the PS5. Is it on? If it's behind another router, type that router's address.`;
+    }
+    const sees = ours ? `The ${id} finds the PS5 by itself.` : `The ${id} finds a PS5 that it isn't paired with${address ? ', so games go to the address you typed' : ''}.`;
+    const runs = runsAs ? `Games run as ${runsAs}.` : 'Nobody who is signed in there is paired yet.';
+    return [sees, ours && runsAs !== undefined && runs, PS5_NEEDS[reason]?.(next)].filter(Boolean).join(' ');
+  });
+  const { input, error, refuse, field } = textField('address-error', 'Address', {
+    autocapitalize: 'none', spellcheck: 'false', inputmode: 'url', 'aria-describedby': 'address-error address-help',
+  });
+  const save = button('Save', '', () => whileBusy(save, async () => {
+    const { id } = chosen();
+    const address = input.value.trim();
+    if (!ADDRESS.test(address)) return refuse('Type an address like 203.0.113.7, or a name like home.example.com.');
+    const failure = await api('api/address', { host: id, address }).then(() => '', (e) => e.message);
+    if (id !== shown) return; // the field is another computer's by now
+    refuse(failure);
+    if (!failure) input.value = '';
+  }));
+  const form = h('form', { class: 'address', onsubmit: (e) => { e.preventDefault(); save.click(); } }, field, save);
+  const help = h('p', { class: 'help', role: 'status', id: 'address-help' });
+  draws.push(() => {
+    const { id, online, bridge, address } = chosen();
+    if (id !== shown) input.value = '';
+    if (id !== shown || !online) {
+      shown = id;
+      show(who, false);
+      refuse('');
+      failed.refuse('');
+    }
+    show(now.line, online);
+    show(form, online);
+    const text = !online ? `The ${id} isn't connected.`
+      : address ? "An address is saved for the next game. It isn't shown, in case somebody sees your screen."
+        : 'Only for a PS5 in another network: the address of its router.';
+    if (help.textContent !== text) help.textContent = text;
+    now.follow(JSON.stringify([id, online, bridge === 'ready', address, state.owner.open, state.owner.paired]), online);
+  });
+  const card = h('section', { class: 'card', tabindex: '-1' }, h('h2', {}, 'PS5'), now.line, who, form, error, help);
+  return card;
 }
 
 const BITRATES = ['5', '8', '10', '15'];
@@ -199,26 +323,15 @@ function qualityCard() {
       return false;
     },
   });
-  const error = h('p', { class: 'error', role: 'alert', id: 'bitrate-error' });
-  const refuse = (wrong) => {
-    input.setAttribute('aria-invalid', String(wrong));
-    error.hidden = !wrong;
-    error.replaceChildren(...(wrong ? [icon('warning', 16), 'Type a number from 2 to 30.'] : []));
-  };
-  const input = h('input', {
-    type: 'text',
+  const { input, error, refuse, field } = textField('bitrate-error', 'Your own, from 2 to 30', {
     inputmode: 'decimal',
-    autocomplete: 'off',
-    class: 'mono',
-    'aria-describedby': 'bitrate-error',
     onchange: () => {
       const mbit = Number(input.value.replace(',', '.'));
       const good = mbit >= 2 && mbit <= 30;
-      refuse(!good);
+      refuse(good ? '' : 'Type a number from 2 to 30.');
       if (good) set({ bitrate: Math.round(mbit * 1000) });
     },
   });
-  const field = h('label', { class: 'field' }, h('span', { class: 'label' }, 'Your own, from 2 to 30'), input);
   const bitrateHelp = h('p', { class: 'help' });
   const settings = h('div', { class: 'pairs' }, fps, resolution,
     h('div', {}, codec, codecHelp), h('div', {}, bitrate, field, error, bitrateHelp));
@@ -232,7 +345,7 @@ function qualityCard() {
     if (shown !== id + mbit) { // not every time: somebody may be typing
       shown = id + mbit;
       input.value = mbit;
-      refuse(false);
+      refuse('');
     }
     if (!custom) error.hidden = true;
     if (quality) {
@@ -377,7 +490,7 @@ export function drawSite(now, fresh) {
     $('owner-content').replaceChildren(h('div', { class: 'columns' },
       h('div', { class: 'column' }, sessionCard(), guestCard(), directCard(), hostCard()),
       // Players on this side: its rows come and go, and must not move the ones that let a guest in.
-      h('div', { class: 'column' }, ...playCards(), playersCard(), qualityCard())));
+      h('div', { class: 'column' }, ...playCards(), playersCard(), qualityCard(), ps5Card())));
   }
   for (const draw of draws) draw();
   if (fresh) showPage('owner', 'Owner');
